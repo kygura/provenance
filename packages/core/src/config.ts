@@ -31,6 +31,17 @@ export interface PipelineConfig {
    * 0 turns it off.
    */
   maxMarketCapUsd: number;
+  /**
+   * Fuzzy band around the liquidity, volume and market-cap-drop thresholds, as
+   * a fraction (0.4 = 40%). A token that misses only those, and by less than
+   * this, is a near-miss: a cheap model call decides on its narrative whether
+   * it still gets a slot (docs/fuzzy-filter.md). 0 turns the band off.
+   */
+  fuzzyTolerance: number;
+  /** Most near-misses sent to the narrative triage call per run. */
+  triageMaxTokens: number;
+  /** A near-miss the triage rejected is not shown to the model again for this long. */
+  triageCooldownHours: number;
   /** Skip re-running the LLM on a token analysed within this window. */
   reanalyseAfterHours: number;
   /** Alert when the composite score is at or above this. */
@@ -348,6 +359,44 @@ export interface ScoringConfig {
   generationBonus?: string;
 }
 
+export const ROUTINE_MODES = ['api-then-routine', 'api', 'routine', 'routine-then-api'] as const;
+export type RoutineMode = (typeof ROUTINE_MODES)[number];
+/** What an unset, blank or unrecognised RESEARCH_MODE means. */
+export const DEFAULT_ROUTINE_MODE: RoutineMode = 'api-then-routine';
+
+/**
+ * Research through a Claude Code routine instead of API credits
+ * (docs/research-routine.md). The full run sends the tokens it has no fresh
+ * report for to the routine's API trigger; the routine researches them and
+ * commits one file per token under `reportsDir`; the next run loads those
+ * files. The launch lane's fast anchor check stays on the API either way.
+ */
+export interface RoutineConfig {
+  /**
+   * The effective mode. RESEARCH_MODE unset means `api-then-routine`, but a
+   * deploy without the trigger URL and token resolves to `api`, so it behaves
+   * exactly as before the routine existed.
+   * `api`: the existing API research, routine off.
+   * `api-then-routine` (the default): research inline on the API; the tokens
+   * the API cannot do (cost ceiling reached, provider refused, research call
+   * failed) go to the routine instead of scoring market-only.
+   * `routine`: never pay for research; tokens without a file score market-only.
+   * `routine-then-api`: API research only when the routine did not deliver:
+   * its trigger failed, or `graceHours` passed with no file.
+   */
+  mode: RoutineMode;
+  /** What RESEARCH_MODE asked for, before the missing-trigger downgrade; the pipeline logs the gap. */
+  requestedMode?: RoutineMode;
+  /** The routine's fire URL: https://api.anthropic.com/v1/claude_code/routines/<id>/fire */
+  triggerUrl?: string;
+  /** The routine's own bearer token (not an API key). */
+  triggerToken?: string;
+  /** Where the routine commits reports, relative to the working directory. */
+  reportsDir: string;
+  /** How long a dispatched token waits for its file before it is dispatched again or falls back. */
+  graceHours: number;
+}
+
 export interface AppConfig {
   databaseUrl: string;
   databaseAuthToken?: string;
@@ -366,6 +415,7 @@ export interface AppConfig {
   cadence: CadenceConfig;
   outcomes: OutcomesConfig;
   scoring: ScoringConfig;
+  routine: RoutineConfig;
   /** Root for fixtures, artifacts and the local sqlite file. */
   dataDir: string;
   logLevel: 'debug' | 'info' | 'warn' | 'error';
@@ -385,6 +435,25 @@ function num(value: string | undefined, fallback: number): number {
   if (value === undefined || value.trim() === '') return fallback;
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+/** A RESEARCH_MODE value, or undefined when it is not one of the four. Strict: the CLI flag uses it. */
+export function parseResearchMode(value: string | undefined): RoutineMode | undefined {
+  const mode = value?.trim().toLowerCase();
+  return (ROUTINE_MODES as readonly string[]).includes(mode ?? '') ? (mode as RoutineMode) : undefined;
+}
+
+/**
+ * RESEARCH_MODE as requested: blank, unset or a typo lands on the default
+ * rather than silently on api.
+ */
+function requestedRoutineMode(value: string | undefined): RoutineMode {
+  return parseResearchMode(value) ?? DEFAULT_ROUTINE_MODE;
+}
+
+/** Routine modes need somewhere to send tokens; without the trigger the routine is off. */
+export function effectiveRoutineMode(requested: RoutineMode, hasTrigger: boolean): RoutineMode {
+  return hasTrigger ? requested : 'api';
 }
 
 function bool(value: string | undefined, fallback: boolean): boolean {
@@ -536,6 +605,10 @@ export function loadConfig(raw: Record<string, string | undefined> = process.env
       minVolume24hUsd: num(env.MIN_VOLUME_24H_USD, 100_000),
       minPoolAgeHours: num(env.MIN_POOL_AGE_HOURS, 2),
       maxMarketCapUsd: num(env.MAX_MARKET_CAP_USD, 30_000_000),
+      // Capped below 1: at 1 the liquidity and volume floors would vanish entirely.
+      fuzzyTolerance: Math.min(0.9, Math.max(0, num(env.FUZZY_TOLERANCE, 0.4))),
+      triageMaxTokens: Math.max(0, Math.trunc(num(env.TRIAGE_MAX_TOKENS, 20))),
+      triageCooldownHours: Math.max(0, num(env.TRIAGE_COOLDOWN_HOURS, 2)),
       reanalyseAfterHours: num(env.REANALYSE_AFTER_HOURS, 72),
       alertScoreThreshold: num(env.ALERT_SCORE_THRESHOLD, 70),
       dryRun: bool(env.DRY_RUN, false),
@@ -647,6 +720,14 @@ export function loadConfig(raw: Record<string, string | undefined> = process.env
       maxPerRun: num(env.OUTCOME_MAX_PER_RUN, 90),
       calibrationMinRows: num(env.CALIBRATION_MIN_ROWS, 200),
     },
+    routine: {
+      mode: effectiveRoutineMode(requestedRoutineMode(env.RESEARCH_MODE), Boolean(env.ROUTINE_TRIGGER_URL && env.ROUTINE_TRIGGER_TOKEN)),
+      requestedMode: requestedRoutineMode(env.RESEARCH_MODE),
+      triggerUrl: env.ROUTINE_TRIGGER_URL || undefined,
+      triggerToken: env.ROUTINE_TRIGGER_TOKEN || undefined,
+      reportsDir: env.ROUTINE_REPORTS_DIR || 'research/reports',
+      graceHours: num(env.ROUTINE_GRACE_HOURS, 6),
+    },
     scoring: {
       weights: env.SCORE_WEIGHTS || undefined,
       generationBonus: env.GENERATION_BONUS || undefined,
@@ -656,5 +737,7 @@ export function loadConfig(raw: Record<string, string | undefined> = process.env
 
 function cadenceMode(value: string | undefined): CadenceConfig['mode'] {
   const mode = value?.trim().toLowerCase();
-  return mode === 'base' || mode === 'elevated' || mode === 'peak' ? mode : 'auto';
+  // Hourly unless told otherwise: narratives move within the hour, and the
+  // per-run ceiling plus the routine overflow bound what an hourly run spends.
+  return mode === 'base' || mode === 'elevated' || mode === 'auto' ? mode : 'peak';
 }

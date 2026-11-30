@@ -20,6 +20,7 @@ import {
   type AppConfig,
   type ChainAnalysis,
   type DeliveryResult,
+  type FuzzyStats,
   type Logger,
   type ProvenanceReport,
   type ProvenanceResearcher,
@@ -37,6 +38,7 @@ import {
   nowIso,
 } from '@provenance/core';
 import { type PipelineDeps, loadRuntimeDeps } from './deps';
+import type { RoutineToken } from '@provenance/research';
 import {
   BUDGET_SOURCE,
   type LlmBudget,
@@ -48,6 +50,15 @@ import {
   sweepDormant,
 } from './launch-lane';
 import { OUTCOMES_SOURCE, collectOutcomes } from './outcomes';
+import {
+  ROUTINE_SOURCE,
+  type DispatchRecord,
+  type RoutineBatch,
+  emptyRoutineStats,
+  lastDispatches,
+  overflowToRoutine,
+  routineAction,
+} from './routine';
 import { collectSocial, emptySocialStats, isSocialSource, reconcileSocial } from './social';
 
 export interface RunOptions {
@@ -82,7 +93,7 @@ function errorMessage(error: unknown): string {
 }
 
 /** Remote channels stay silent in a dry run; local ones still show their work. */
-function selectSinks(sinks: AlertChannelSink[], dryRun: boolean): AlertChannelSink[] {
+export function selectSinks(sinks: AlertChannelSink[], dryRun: boolean): AlertChannelSink[] {
   return sinks.filter(
     (sink) => sink.enabled && (!dryRun || sink.channel === 'console' || sink.channel === 'file'),
   );
@@ -189,6 +200,30 @@ export async function runPipeline(
       cachePut: (key, url, content) => store.putCachedEvidence(key, url, content),
     };
 
+    // ---- Research routine (docs/research-routine.md) -------------------------
+    // Set up before the launch lane: both lanes add to one dispatch list, and
+    // the single trigger fires after both. `app.routine.mode` is already
+    // effective (api when the trigger secrets are missing).
+    if (app.routine.mode === 'api' && app.routine.requestedMode && app.routine.requestedMode !== 'api') {
+      log.info('research routine off: ROUTINE_TRIGGER_URL or ROUTINE_TRIGGER_TOKEN is not set; researching through the API', {
+        requested: app.routine.requestedMode,
+      });
+    }
+    const routineOn =
+      app.routine.mode !== 'api' && resolved.loadRoutineReport !== undefined && resolved.routineToken !== undefined;
+    const routineStats = routineOn ? emptyRoutineStats() : undefined;
+    if (routineStats) stats.routine = routineStats;
+    const toDispatch: RoutineToken[] = [];
+    let dispatches = new Map<string, DispatchRecord>();
+    if (routineOn) {
+      try {
+        dispatches = lastDispatches(await store.listRuns(DAILY_SPEND_RUN_LIMIT), id);
+      } catch (error) {
+        log.warn('could not read earlier dispatches; treating every token as new', { error: errorMessage(error) });
+      }
+    }
+    const routineBatch: RoutineBatch | undefined = routineStats ? { stats: routineStats, toDispatch, dispatches } : undefined;
+
     // ---- Launch lane: first, so the verdict at launch gets the budget first ---
     // The point of the project is judging a meme before its token trends, not
     // after; trending research only gets what the launch lane leaves.
@@ -208,6 +243,7 @@ export async function runPipeline(
             concurrency,
             analyzerCtx,
             researchCtx,
+            routine: routineBatch,
           })),
         );
       } catch (error) {
@@ -223,15 +259,35 @@ export async function runPipeline(
       log.debug('dropped by filter', { tokenId: drop.tokenId, reason: drop.reason });
     }
 
-    const triaged = deferAboveSoftCap(resolved.triageOrder(filtered.kept), app.pipeline.maxMarketCapUsd);
+    // ---- Fuzzy band: near-misses the model vouches for join the candidates ---
+    // After the launch lane, so the budget it spent is already on the books.
+    const fuzzyKept = await triageNearMisses(filtered.nearMiss ?? [], {
+      app,
+      store,
+      deps: resolved,
+      log: log.child('fuzzy'),
+      budget,
+      stats,
+      runId: id,
+      skipLlm: options.skipLlm === true,
+    });
+    const candidates = [...filtered.kept, ...fuzzyKept];
+
+    const triaged = deferAboveSoftCap(resolved.triageOrder(candidates), app.pipeline.maxMarketCapUsd);
     // With chains configured, they take turns at the cap, CHAIN_PRIORITY
     // first; otherwise the cross-source sort decides alone.
     const cap = Math.max(0, app.pipeline.maxTokensPerRun);
     selected = app.pipeline.chains.length > 1 ? selectByChain(triaged, cap, CHAIN_PRIORITY) : triaged.slice(0, cap);
+    if (stats.fuzzy && fuzzyKept.length > 0) {
+      const kept = new Set(fuzzyKept.map((s) => s.tokenId));
+      stats.fuzzy.selected = selected.filter((s) => kept.has(s.tokenId)).map((s) => s.tokenId);
+      for (const tokenId of stats.fuzzy.selected) log.info('fuzzy near-miss selected', { tokenId });
+    }
     log.info('discovery complete', {
       entries: discovery.entries.length,
       merged: snapshots.length,
       kept: filtered.kept.length,
+      fuzzyKept: fuzzyKept.length,
       selected: selected.length,
     });
 
@@ -265,12 +321,60 @@ export async function runPipeline(
           tokenLog.info('reusing provenance report', {
             ageHours: Number(hoursBetween(prior.generatedAt).toFixed(1)),
           });
+        }
+
+        // ---- Stage 4b: the routine's committed report, or a reason to wait ---
+        let viaApi = provenance === undefined;
+        if (provenance === undefined && routineOn && routineStats) {
+          const load = resolved.loadRoutineReport!(app.routine.reportsDir, snapshot, {
+            maxAgeHours: app.pipeline.reanalyseAfterHours,
+          });
+          if (load.kind === 'invalid') {
+            routineStats.invalid += 1;
+            stats.sourceErrors.push({
+              source: ROUTINE_SOURCE,
+              error: `${snapshot.tokenId}: ${load.issues.slice(0, 2).join('; ')}`,
+            });
+          }
+          const action = routineAction(load, dispatches.get(snapshot.tokenId), app.routine);
+          if (action === 'use' && load.kind === 'report') {
+            await store.saveProvenance(id, load.report);
+            provenance = load.report;
+            routineStats.loaded += 1;
+            tokenLog.info('loaded routine report', { repairs: load.repairs.length });
+          } else if (action === 'skip') {
+            routineStats.skipped += 1;
+            tokenLog.info('routine judged it not worth a report; market-only score');
+          } else if (action === 'wait') {
+            routineStats.waiting += 1;
+            tokenLog.info('waiting on the routine; market-only score');
+          } else if (action === 'dispatch') {
+            toDispatch.push(resolved.routineToken!(snapshot, chain));
+            tokenLog.info('sending to the routine; market-only score');
+          } else if (app.routine.mode !== 'api-then-routine') {
+            // The API is the first choice in api-then-routine, not a fallback.
+            routineStats.fellBack += 1;
+            tokenLog.info('routine did not deliver; researching through the API');
+          }
+          viaApi = action === 'api';
+        }
+
+        // `api-then-routine`: what the API cannot do goes to the routine, not market-only.
+        const overflow = (reason: string) => {
+          const queued = overflowToRoutine(routineBatch, app.routine, () => resolved.routineToken?.(snapshot, chain));
+          if (queued) tokenLog.info('API cannot research it; sending to the routine', { reason });
+        };
+
+        if (!viaApi) {
+          // Settled above: reused, loaded from the routine, or left to it.
         } else if (options.skipLlm) {
           tokenLog.debug('llm disabled; market-only score');
         } else if (budget.exhausted) {
           tokenLog.warn('llm budget exhausted; market-only score');
+          overflow('budget');
         } else if (researcherFailed) {
           tokenLog.debug('researcher unavailable; market-only score');
+          overflow('researcher');
         } else {
           const evidence = await resolved.collectEvidence(snapshot, researchCtx);
           if (!researcher) {
@@ -280,6 +384,7 @@ export async function runPipeline(
               researcherFailed = true;
               stats.sourceErrors.push({ source: 'research', error: errorMessage(error) });
               tokenLog.error('researcher unavailable', { error: errorMessage(error) });
+              overflow('researcher');
             }
           }
           if (researcher) {
@@ -296,6 +401,7 @@ export async function runPipeline(
             if (failed !== undefined) {
               tokenLog.warn('research failed; not saved', { error: failed });
               llmFailed(budget, `research:${snapshot.tokenId}`, failed, stats.sourceErrors, log);
+              overflow('failed');
             } else {
               await store.saveProvenance(id, report);
               provenance = report;
@@ -326,6 +432,38 @@ export async function runPipeline(
         return { tokenId: snapshot.tokenId, status: 'failed', error: message, alerts: [] };
       }
     });
+
+    // One trigger per run, for every token still without a report, from either
+    // lane (a launches-only run fires too). Not on --no-llm or a dry run:
+    // firing starts a real session.
+    if (routineStats && toDispatch.length > 0) {
+      if (options.skipLlm || app.pipeline.dryRun) {
+        log.info('routine dispatch skipped', { tokens: toDispatch.length, reason: options.skipLlm ? 'llm disabled' : 'dry run' });
+      } else if (!resolved.routinePayloadText || !resolved.fireRoutine) {
+        log.warn('routine dispatch unavailable in this build');
+      } else {
+        const payload = resolved.routinePayloadText({
+          batchId: `${id}-routine`,
+          runId: id,
+          fileVersion: 1,
+          reportsDir: app.routine.reportsDir,
+          tokens: toDispatch,
+        });
+        const fired = await resolved.fireRoutine(app.routine, payload.text);
+        routineStats.dispatched = payload.sent;
+        routineStats.dispatchOk = fired.ok;
+        if (fired.sessionUrl) routineStats.sessionUrl = fired.sessionUrl;
+        if (payload.dropped.length > 0) {
+          log.warn('routine payload over the size cap; tokens left for the next run', { dropped: payload.dropped });
+        }
+        if (fired.ok) {
+          log.info('routine dispatched', { tokens: payload.sent.length, session: fired.sessionUrl });
+        } else {
+          stats.sourceErrors.push({ source: ROUTINE_SOURCE, error: `trigger failed: ${fired.error ?? 'unknown'}` });
+          log.error('routine trigger failed', { error: fired.error, status: fired.status });
+        }
+      }
+    }
 
     for (const outcome of outcomes) {
       if (outcome.status === 'analysed') stats.analysed += 1;
@@ -411,6 +549,95 @@ export async function runPipeline(
   };
   if (fatal) record.error = fatal;
   return record;
+}
+
+interface FuzzyContext {
+  app: AppConfig;
+  store: ProvenanceStore;
+  deps: PipelineDeps;
+  log: Logger;
+  budget: LlmBudget;
+  stats: RunStats;
+  runId: string;
+  skipLlm: boolean;
+}
+
+/** Source tag for a failed triage call in `stats.sourceErrors`. */
+export const TRIAGE_SOURCE = 'triage';
+
+/**
+ * Asks the model which near-misses have a narrative worth a slot, and returns
+ * the ones it kept. Fails closed: with no LLM work (`--no-llm`, an exhausted
+ * budget, no triage dep, a tolerance of 0) every near-miss stays dropped, and
+ * a failed call keeps none. Rejections are recorded in `stats.fuzzy.rejected`
+ * so the next runs inside the cooldown skip them without a call.
+ */
+async function triageNearMisses(
+  nearMiss: readonly { snapshot: TokenSnapshot; reasons: string[] }[],
+  ctx: FuzzyContext,
+): Promise<TokenSnapshot[]> {
+  if (nearMiss.length === 0) return [];
+  const { app, deps, log, budget, stats } = ctx;
+  const fuzzy: FuzzyStats = { nearMiss: nearMiss.length, triaged: 0, kept: 0, costUsd: 0, rejected: [] };
+  stats.fuzzy = fuzzy;
+  log.info('near-misses found', { count: nearMiss.length });
+
+  if (ctx.skipLlm || budget.exhausted || !deps.triageNearMisses) {
+    log.debug('near-misses dropped: no LLM triage available', {
+      reason: ctx.skipLlm ? 'llm disabled' : budget.exhausted ? 'budget exhausted' : 'no triage dep',
+    });
+    return [];
+  }
+
+  // Not shown again while a recent run's rejection still stands.
+  let cooling = new Set<string>();
+  try {
+    cooling = recentRejections(await ctx.store.listRuns(DAILY_SPEND_RUN_LIMIT), ctx.runId, app.pipeline.triageCooldownHours);
+  } catch (error) {
+    log.warn('could not read earlier rejections; triaging every near-miss', { error: errorMessage(error) });
+  }
+  const fresh = nearMiss.filter((n) => !cooling.has(n.snapshot.tokenId));
+  if (fresh.length < nearMiss.length) log.info('near-misses in cooldown skipped', { count: nearMiss.length - fresh.length });
+  if (fresh.length === 0) return [];
+
+  // Best candidates first, so the cap drops the least promising.
+  const bySnapshot = new Map(fresh.map((n) => [n.snapshot.tokenId, n]));
+  const ordered = deps.triageOrder(fresh.map((n) => n.snapshot)).map((s) => bySnapshot.get(s.tokenId)!);
+  const result = await deps.triageNearMisses(app, log, ordered);
+  if (!result.called) return [];
+
+  fuzzy.triaged = result.sent.length;
+  fuzzy.costUsd = Number(result.costUsd.toFixed(6));
+  spend(budget, result.costUsd, stats.sourceErrors, log);
+  stats.llmCostUsd = Number(budget.spent.toFixed(6));
+  if (result.failed !== undefined) {
+    llmFailed(budget, TRIAGE_SOURCE, result.failed, stats.sourceErrors, log);
+    return [];
+  }
+
+  const decided = new Map(result.decisions.map((d) => [d.tokenId, d]));
+  const keptSnapshots: TokenSnapshot[] = [];
+  for (const sentId of result.sent) {
+    const decision = decided.get(sentId);
+    if (!decision) continue; // Unanswered: not kept, and not rejected either, so it is asked again.
+    log.debug('triage decision', { tokenId: sentId, keep: decision.keep, reason: decision.reason });
+    if (decision.keep) keptSnapshots.push(bySnapshot.get(sentId)!.snapshot);
+    else fuzzy.rejected!.push(sentId);
+  }
+  fuzzy.kept = keptSnapshots.length;
+  return keptSnapshots;
+}
+
+/** Tokens rejected by the triage of any other run that started within `cooldownHours`. */
+export function recentRejections(runs: readonly RunRecord[], excludeId: string, cooldownHours: number, nowMs = Date.now()): Set<string> {
+  const rejected = new Set<string>();
+  if (cooldownHours <= 0) return rejected;
+  const since = nowMs - cooldownHours * 3_600_000;
+  for (const run of runs) {
+    if (run.id === excludeId || Date.parse(run.startedAt) < since) continue;
+    for (const tokenId of run.stats.fuzzy?.rejected ?? []) rejected.add(tokenId);
+  }
+  return rejected;
 }
 
 /**

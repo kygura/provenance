@@ -30,8 +30,11 @@ Local development instead: leave `DATABASE_URL` at its default
 ## 2. Scheduled runner — GitHub Actions
 
 `.github/workflows/provenance.yml` (full run, hourly cron behind a cadence
-gate: twice daily at quiet volume, see [cadence.md](cadence.md)) and `launches.yml`
-(launch lane, every 30 minutes) both run on a cron and on manual dispatch. They
+gate: every 4 hours at quiet volume, up to hourly, see [cadence.md](cadence.md))
+and `launches.yml` (launch lane, every 30 minutes) both run on a cron and on
+manual dispatch. `ingest.yml` (routine reports into the database on a push) and
+`research.yml` (one token, on dispatch) are described in
+[research-routine.md](research-routine.md). The two lanes
 share one job, `run-lane.yml`, which is the only place secrets and variables are
 forwarded to the worker; a new provider's key is one line there. Add the
 secrets under **Settings → Secrets and variables → Actions**:
@@ -169,5 +172,8 @@ repo variable: the workflow does not forward it, so the default in
 
 `LLM_MAX_COST_USD_PER_DAY` caps the trailing 24 hours across every run of both
 lanes; a run's budget is the smaller of the two. It is off (0) by default, and
-the cadence gate will not raise the full run above twice daily until it is set,
-since a faster cadence multiplies the per-run worst case.
+the cadence gate will not raise the full run above every 4 hours until it is set,
+since a faster cadence multiplies the per-run worst case. With the research
+routine set up, a spent ceiling sends the remaining research to the routine
+instead of leaving tokens unresearched (`RESEARCH_MODE`, default
+`api-then-routine`).

@@ -420,6 +420,25 @@ export class LibsqlStore implements ProvenanceStore {
     return row ? rowToProvenance(row as SqlRow, this.logger) : null;
   }
 
+  async latestSnapshot(tokenId: string): Promise<TokenSnapshot | null> {
+    const row = await this.one({
+      sql: `SELECT ${SNAPSHOT_COLUMNS}
+            FROM snapshots sn JOIN tokens t ON t.id = sn.token_id
+            WHERE sn.token_id = ?
+            ORDER BY sn.captured_at DESC LIMIT 1`,
+      args: [tokenId],
+    });
+    return row ? rowToSnapshot(row as SqlRow, row as SqlRow, this.logger) : null;
+  }
+
+  async latestChainAnalysis(tokenId: string): Promise<ChainAnalysis | null> {
+    const row = await this.one({
+      sql: 'SELECT * FROM chain_analysis WHERE token_id = ? ORDER BY created_at DESC LIMIT 1',
+      args: [tokenId],
+    });
+    return row ? rowToChainAnalysis(row as SqlRow, this.logger) : null;
+  }
+
   async scoreHistory(tokenId: string, limit = 50): Promise<ProvenanceScore[]> {
     // Most recent N, returned oldest first — the shape delta rules want.
     const rows = await this.all({

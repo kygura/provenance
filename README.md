@@ -17,7 +17,7 @@ about the thing the token points at that does not mention the token.
 The order of events decides it, and the code compares the dates, not the model.
 An anchored launch gets the full research straight away: lineage, prior
 cycles, and whether this token is the one the meme's audience will accept.
-Trending lists (DexTools, DexScreener, GeckoTerminal, twice a day) are the
+Trending lists (DexTools, DexScreener, GeckoTerminal, every 4 h or faster) are the
 outcome, recorded against a verdict that came first. They are not the trigger.
 
 ## Why lineage matters to the verdict
@@ -63,7 +63,7 @@ up on a list. See [`docs/launch-lane.md`](docs/launch-lane.md).
 | Piece | Runs on | Cost |
 |---|---|---|
 | Launch lane: new pools, gate, verdict, research | GitHub Actions cron, every 30 min | ~1.5–3k Actions min/month: free on a public repo, over the 2k private quota |
-| Trending lane: lists, analysis, research | GitHub Actions cron, hourly behind a cadence gate (twice daily at quiet volume) | free tier |
+| Trending lane: lists, analysis, research | GitHub Actions cron, hourly behind a cadence gate (every 4 h at quiet volume, up to hourly) | free tier |
 | Database | libSQL / Turso (or a local SQLite file) | free tier |
 | Dashboard | Vercel | free tier |
 | LLM | Claude (Haiku 5.5 gathers evidence, Sonnet 5 judges and runs the anchor check) when `ANTHROPIC_API_KEY` is set, switching mid-run to Kimi K3 / K2.6 on Moonshot if Anthropic fails; Kimi alone with only `MOONSHOT_API_KEY` | paid, per token |

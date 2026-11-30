@@ -255,6 +255,18 @@ export class FakeStore implements ProvenanceStore {
     return this.priorReports.get(tokenId) ?? null;
   }
 
+  /** Newest by `capturedAt`; a test seeds `snapshots` directly. */
+  async latestSnapshot(tokenId: string): Promise<TokenSnapshot | null> {
+    this.guard('latestSnapshot');
+    const own = this.snapshots.filter((snapshot) => snapshot.tokenId === tokenId);
+    return own.sort((a, b) => b.capturedAt.localeCompare(a.capturedAt))[0] ?? null;
+  }
+
+  async latestChainAnalysis(tokenId: string): Promise<ChainAnalysis | null> {
+    this.guard('latestChainAnalysis');
+    return this.chainAnalyses.filter((chain) => chain.tokenId === tokenId).at(-1) ?? null;
+  }
+
   async scoreHistory(tokenId: string): Promise<ProvenanceScore[]> {
     this.guard('scoreHistory');
     return this.priorScores.get(tokenId) ?? [];

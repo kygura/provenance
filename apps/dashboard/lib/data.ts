@@ -182,3 +182,76 @@ export function scoreHistory(
 ): Promise<Result<ProvenanceScore[]>> {
   return query('score history', (s) => s.scoreHistory(tokenId, limit));
 }
+
+/** A slim, serialisable row for the "latest scanned" feed (no report bodies). */
+export interface ScannedRow {
+  tokenId: string;
+  chain: string;
+  symbol: string;
+  name: string;
+  capturedAt: string;
+  tier?: string;
+  score?: number;
+  verdict?: string;
+  liquidityUsd?: number;
+  volume24hUsd?: number;
+  marketCapUsd?: number;
+  priceChange24h?: number;
+  runId: string;
+}
+
+/**
+ * Newest tokens from the newest run that has snapshots. The launch lane writes a
+ * `runs` row every hour with no snapshots, so the latest run alone is often empty;
+ * walk back a few runs until one has tokens.
+ */
+export function latestScanned(limit = 30): Promise<Result<ScannedRow[]>> {
+  return query('latest scanned', async (s) => {
+    const runs = await s.listRuns(12);
+    for (const run of runs) {
+      const rows = await s.listDossiers({ runId: run.id, orderBy: 'capturedAt', limit });
+      if (rows.length === 0) continue;
+      return rows.map(
+        (d): ScannedRow => ({
+          tokenId: d.snapshot.tokenId,
+          chain: d.snapshot.chain,
+          symbol: d.snapshot.symbol,
+          name: d.snapshot.name,
+          capturedAt: d.snapshot.capturedAt,
+          tier: d.score?.tier,
+          score: d.score?.total,
+          verdict: d.provenance?.recycleVerdict,
+          liquidityUsd: d.snapshot.metrics.liquidityUsd,
+          volume24hUsd: d.snapshot.metrics.volume24hUsd,
+          marketCapUsd: d.snapshot.metrics.marketCapUsd ?? d.snapshot.metrics.fdvUsd,
+          priceChange24h: d.snapshot.metrics.priceChange24h,
+          runId: run.id,
+        }),
+      );
+    }
+    return [];
+  });
+}
+
+/**
+ * Which of these tokens already have a provenance report in the database. One
+ * light query per token (the store has no bulk "exists"), a few at a time; callers
+ * cache the answer, so this does not run on every poll.
+ */
+export function reportedTokens(tokenIds: readonly string[]): Promise<Result<Set<string>>> {
+  return query('seen tokens', async (s) => {
+    const seen = new Set<string>();
+    const queue = [...tokenIds];
+    const worker = async () => {
+      for (let id = queue.shift(); id !== undefined; id = queue.shift()) {
+        try {
+          if ((await s.latestProvenance(id)) !== null) seen.add(id);
+        } catch {
+          // One bad lookup must not blank the whole column.
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: 6 }, worker));
+    return seen;
+  });
+}

@@ -2,19 +2,18 @@ name: Provenance run
 
 on:
   schedule:
-    # Every 4 h on the cadence slots, gated. `cli.ts cadence` decides whether
-    # this slot is due from
-    # the trailing week of stored runs (apps/worker/src/cadence.ts): at quiet
-    # volume only 06:00 and 18:00 UTC are, as before; a hotter meme market
-    # tightens it to every 4 h, then every hour. CADENCE_MODE pins a level;
-    # auto mode stays at base until LLM_MAX_COST_USD_PER_DAY is set. GitHub's
-    # scheduler is best-effort and fires late under load, so the gate also
-    # runs an overdue slot. It also stops running on repositories with no
-    # activity for 60 days. Hourly ticks only matter at peak, which auto mode
-    # can't reach until LLM_MAX_COST_USD_PER_DAY is set; on a private repo each
-    # skipped tick still bills a minute. Go back to '0 * * * *' for peak.
-    - cron: '0 2,6,10,14,18,22 * * *'
-  # The same 4-hourly tick from `ops/cron-trigger`, which fires on time. It asks
+    # Hourly, gated. `cli.ts cadence` decides whether this hour is due from
+    # the trailing week of stored runs (apps/worker/src/cadence.ts): every 4 h
+    # at quiet volume (02, 06, 10, 14, 18, 22 UTC), every 2 h when the meme
+    # market heats up, every hour at peak. CADENCE_MODE defaults to peak
+    # (hourly); auto lets the signals decide. GitHub's scheduler
+    # is best-effort and fires late under load, so the gate also runs an
+    # overdue slot. It also stops running on repositories with no activity for
+    # 60 days. Each skipped tick still bills a minute on a private repo
+    # (docs/cadence.md, "Actions minutes"); ops/cron-trigger sends the same
+    # hourly tick on time, and this cron is its fallback.
+    - cron: '0 * * * *'
+  # The same hourly tick from `ops/cron-trigger`, which fires on time. It asks
   # the cadence gate exactly like the schedule does.
   repository_dispatch:
     types: [full-run]
@@ -32,6 +31,16 @@ on:
         description: 'Comma-separated chains (blank = all configured)'
         type: string
         default: ''
+      research_mode:
+        description: 'default = the RESEARCH_MODE repo variable'
+        type: choice
+        default: default
+        options:
+          - default
+          - api
+          - api-then-routine
+          - routine
+          - routine-then-api
 
 # One run at a time: a slow run must never overlap the next scheduled one and
 # write interleaved rows for the same token.
@@ -49,6 +58,7 @@ jobs:
       dry_run: ${{ inputs.dry_run == true }}
       limit: ${{ inputs.limit || '' }}
       chains: ${{ inputs.chains || '' }}
+      research_mode: ${{ inputs.research_mode || '' }}
       timeout_minutes: 45
       artifact_prefix: provenance-run
       retention_days: 14

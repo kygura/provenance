@@ -12,11 +12,10 @@ const EVENTS = {
   // day on a private repo (a run bills a minute); LAUNCHES_LOOKBACK_HOURS
   // (default 6) still covers every block between ticks.
   '15,45 * * * *': 'launches',
-  // The cadence gate's base and elevated slots (06:00 anchor, every 4 h).
-  // An hourly tick only matters at peak, which auto mode can't reach until
-  // LLM_MAX_COST_USD_PER_DAY is set; the other 18 ticks were gate-only runs
-  // billed a minute each. Go back to '0 * * * *' if you enable peak.
-  '0 2,6,10,14,18,22 * * *': 'full-run',
+  // Every hour; the cadence gate decides whether the hour is due (every 4 h at
+  // base, every 2 h elevated, hourly at peak: docs/cadence.md). A skipped tick
+  // is a gate-only run, billed a minute on a private repo.
+  '0 * * * *': 'full-run',
 };
 
 async function dispatch(env, eventType) {

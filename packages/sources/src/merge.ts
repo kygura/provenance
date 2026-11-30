@@ -215,9 +215,22 @@ export interface DroppedSnapshot {
   reason: string;
 }
 
+export interface NearMissSnapshot {
+  snapshot: TokenSnapshot;
+  /** Each threshold it missed, in the same words as a drop reason. */
+  reasons: string[];
+}
+
 export interface FilterResult {
   kept: TokenSnapshot[];
   dropped: DroppedSnapshot[];
+  /**
+   * Tokens that missed ONLY liquidity, 24h volume or the market-cap hard drop,
+   * and by less than `pipeline.fuzzyTolerance`. Neither kept nor dropped: the
+   * caller decides (the pipeline asks a model about the narrative). Always
+   * empty when the tolerance is 0.
+   */
+  nearMiss: NearMissSnapshot[];
 }
 
 /**
@@ -237,64 +250,88 @@ export interface FilterResult {
  * case (we could not even name the chain, so we cannot analyse it) but pass
  * when no chain filter is configured.
  *
+ * FUZZY BAND: a hard cutoff discards a token with a solid narrative that is
+ * only a little thin. A token whose ONLY misses are liquidity, volume or the
+ * market-cap hard drop, each within `fuzzyTolerance` of its threshold, comes
+ * back in `nearMiss` instead of `dropped`. Everything else (chain, pool age,
+ * unknown liquidity, a miss by more than the band) is still a plain drop, and
+ * a token that fails one rule by a little and another by a lot is dropped.
+ *
  * Every drop reason names the rule, the observed value and the threshold.
  */
 export function filterSnapshots(snapshots: TokenSnapshot[], pipeline: PipelineConfig): FilterResult {
   const kept: TokenSnapshot[] = [];
   const dropped: DroppedSnapshot[] = [];
+  const nearMiss: NearMissSnapshot[] = [];
   const allowed = new Set(pipeline.chains ?? []);
 
   for (const snapshot of snapshots) {
-    const reason = rejectionReason(snapshot, pipeline, allowed);
-    if (reason) dropped.push({ tokenId: snapshot.tokenId, reason });
+    const verdict = judge(snapshot, pipeline, allowed);
+    if (verdict.hard) dropped.push({ tokenId: snapshot.tokenId, reason: verdict.hard });
+    else if (verdict.near.length > 0) nearMiss.push({ snapshot, reasons: verdict.near });
     else kept.push(snapshot);
   }
 
-  return { kept, dropped };
+  return { kept, dropped, nearMiss };
 }
 
-function rejectionReason(
+/** `hard` is the first rule it failed outright; `near` the fuzzy misses, only meaningful without a `hard`. */
+function judge(
   snapshot: TokenSnapshot,
   pipeline: PipelineConfig,
   allowed: Set<TokenSnapshot['chain']>,
-): string | undefined {
+): { hard?: string; near: string[] } {
   if (allowed.size > 0 && !allowed.has(snapshot.chain)) {
-    return `chain: ${snapshot.chain} not in configured chains [${[...allowed].join(', ')}]`;
+    return { hard: `chain: ${snapshot.chain} not in configured chains [${[...allowed].join(', ')}]`, near: [] };
   }
 
+  // 0 (or less, or NaN from a bad env value) means no band: every miss is hard.
+  const tolerance = pipeline.fuzzyTolerance > 0 ? pipeline.fuzzyTolerance : 0;
+  const near: string[] = [];
   const metrics = snapshot.metrics ?? {};
 
   // Unknown liquidity is dropped, unlike the other metrics: a row with no
   // market data is almost always a DexScreener boost or profile that never
-  // hydrated, i.e. paid promotion with nothing behind it yet.
+  // hydrated, i.e. paid promotion with nothing behind it yet. It never fuzzes.
   const liquidity = metrics.liquidityUsd;
   if (pipeline.minLiquidityUsd > 0 && liquidity === undefined) {
-    return 'minLiquidityUsd: liquidity unknown (no market data for the token)';
+    return { hard: 'minLiquidityUsd: liquidity unknown (no market data for the token)', near };
   }
   if (pipeline.minLiquidityUsd > 0 && liquidity !== undefined && liquidity < pipeline.minLiquidityUsd) {
-    return `minLiquidityUsd: known liquidity ${fmt(liquidity)} < ${fmt(pipeline.minLiquidityUsd)}`;
+    const reason = `minLiquidityUsd: known liquidity ${fmt(liquidity)} < ${fmt(pipeline.minLiquidityUsd)}`;
+    if (liquidity < pipeline.minLiquidityUsd * (1 - tolerance)) return { hard: reason, near };
+    near.push(reason);
   }
 
   const volume = metrics.volume24hUsd;
   if (pipeline.minVolume24hUsd > 0 && volume !== undefined && volume < pipeline.minVolume24hUsd) {
-    return `minVolume24hUsd: known 24h volume ${fmt(volume)} < ${fmt(pipeline.minVolume24hUsd)} (missing volume is kept)`;
+    const reason = `minVolume24hUsd: known 24h volume ${fmt(volume)} < ${fmt(pipeline.minVolume24hUsd)} (missing volume is kept)`;
+    if (volume < pipeline.minVolume24hUsd * (1 - tolerance)) return { hard: reason, near };
+    near.push(reason);
   }
 
+  // Pool age never fuzzes: a pool that young has nothing to research yet, and
+  // no narrative changes that.
   const age = knownAgeHours(snapshot);
   if (pipeline.minPoolAgeHours > 0 && age !== undefined && age < pipeline.minPoolAgeHours) {
-    return `minPoolAgeHours: known pool age ${age.toFixed(2)}h < ${pipeline.minPoolAgeHours}h (unknown pool age is kept)`;
+    return {
+      hard: `minPoolAgeHours: known pool age ${age.toFixed(2)}h < ${pipeline.minPoolAgeHours}h (unknown pool age is kept)`,
+      near,
+    };
   }
 
   // Size, not age: an old token nobody found yet is still a candidate. The
   // ceiling is soft (the pipeline defers tokens above it); only well past it
-  // is a token dropped here.
+  // is a token dropped here, and only well past THAT without a fuzzy band.
   const size = sizeUsd(metrics);
   const hardCap = pipeline.maxMarketCapUsd * MARKET_CAP_HARD_FACTOR;
   if (pipeline.maxMarketCapUsd > 0 && size !== undefined && size > hardCap) {
-    return `maxMarketCapUsd: market cap/FDV ${fmt(size)} > ${fmt(hardCap)} (${MARKET_CAP_HARD_FACTOR}x the soft ceiling), already had its run (unknown cap is kept)`;
+    const reason = `maxMarketCapUsd: market cap/FDV ${fmt(size)} > ${fmt(hardCap)} (${MARKET_CAP_HARD_FACTOR}x the soft ceiling), already had its run (unknown cap is kept)`;
+    if (size > hardCap * (1 + tolerance)) return { hard: reason, near };
+    near.push(reason);
   }
 
-  return undefined;
+  return { near };
 }
 
 function knownAgeHours(snapshot: TokenSnapshot): number | undefined {

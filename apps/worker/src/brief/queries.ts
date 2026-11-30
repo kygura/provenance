@@ -100,6 +100,7 @@ export const SQL_A_FULL_RUNS = `WITH fr AS (
   SELECT id, started_at, status FROM runs r
   WHERE status IN ('ok','partial')
     AND EXISTS (SELECT 1 FROM snapshots s WHERE s.run_id = r.id)
+    AND coalesce(json_extract(r.stats_json,'$.lane'),'full') = 'full'
 ),
 cur AS (SELECT id, started_at, status FROM fr ORDER BY started_at DESC, id DESC LIMIT 1),
 prev AS (

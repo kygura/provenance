@@ -71,6 +71,17 @@ describe('query A: CUR/PREV selection', () => {
     expect(prev?.id).toBe('run_prev');
   });
 
+  test('an ingest, manual or launch run that carries snapshots is not CUR (only lane full counts)', async () => {
+    await seedTwoFullRunsAndLaunchLane();
+    for (const [id, lane] of [['run_ingest', 'ingest'], ['run_manual', 'manual'], ['run_launch_snap', 'launches']] as const) {
+      await seedRun(db.store, id, hoursAgo(0.1), 'ok', { lane });
+      await seedToken(db.store, id, { tokenId: Y, at: hoursAgo(0.1) });
+    }
+    const { cur, prev } = await queryFullRuns(db.store.raw);
+    expect(cur?.id).toBe('run_cur');
+    expect(prev?.id).toBe('run_prev');
+  });
+
   test('a failed or running run with snapshots is not CUR', async () => {
     await seedTwoFullRunsAndLaunchLane();
     await seedRun(db.store, 'run_failed', hoursAgo(0.2), 'failed');

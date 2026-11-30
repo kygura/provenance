@@ -27,16 +27,20 @@ import {
   type ParsedArgs,
   applyFlags,
   flagBool,
+  flagNumber,
   flagString,
   llmDisabled,
   parseArgs,
   validateEnv,
+  validateTokenId,
 } from './args';
 import { type PipelineDeps, loadRuntimeDeps } from './deps';
 import { type SetupStore, briefAlerts, briefSettings, runBrief, usableModels, writeStepSummary } from './brief';
 import type { SqlExecutor } from './brief/queries';
 import type { FetchLike } from './brief/regime';
 import { runPipeline } from './pipeline';
+import { runIngest } from './ingest';
+import { runResearchOne } from './research-one';
 import { collectOutcomes, onePerTokenDay } from './outcomes';
 import {
   DEFAULT_GENERATION_BONUS,
@@ -86,6 +90,12 @@ commands:
                            (the full run's last step, on its own); --dry-run: count only
   calibrate                fit the score's components to the outcomes; reads only, writes nothing,
                            suggests SCORE_WEIGHTS / GENERATION_BONUS (docs/calibration.md)
+  ingest                   load routine reports from the reports dir into the database: score,
+                           alert rules, saved under an "ingest" run (docs/research-routine.md);
+                           no LLM, no API key; --dir <path>, --since-hours N
+  research --token chain:address
+                           research one token now, per --research-mode (default: RESEARCH_MODE),
+                           saved under a "manual" run; a routine report arrives through ingest
   help, version
 
 options:
@@ -99,6 +109,10 @@ options:
   --status active|expressed|dormant|dismissed   watchlist: filter by status
   --verdict anchored|forced|unclear            watchlist: filter by verdict
   --lane launches          run: the launch lane only (the 30-minute cadence)
+  --token chain:address    research: the token to research
+  --research-mode MODE     research: api | api-then-routine | routine | routine-then-api
+  --dir PATH               ingest: reports directory (default ROUTINE_REPORTS_DIR or research/reports)
+  --since-hours N          ingest: skip files generated more than N hours ago
   --format table|json|markdown
   --json                   calibrate: print the report as JSON
   --verbose, -v            debug logging
@@ -317,6 +331,65 @@ async function cmdAnalyze(
   } finally {
     await store.close().catch(() => undefined);
   }
+}
+
+async function cmdIngest(
+  app: AppConfig,
+  parsed: ParsedArgs,
+  logger: Logger,
+  deps: PipelineDeps,
+  style: Style,
+): Promise<number> {
+  const since = flagNumber(parsed.flags, 'since-hours').value;
+  const result = await runIngest(app, logger, deps, {
+    dir: flagString(parsed.flags, 'dir') ?? app.routine.reportsDir,
+    ...(since !== undefined ? { sinceHours: since } : {}),
+  });
+  const { stats } = result;
+  print(
+    `${style.bold('ingest')} ${style.dim(
+      `files=${stats.files} ingested=${stats.ingested.length} already=${stats.alreadyIngested} skipped=${stats.skipped} stale=${stats.stale} invalid=${stats.invalid} no-snapshot=${stats.noSnapshot}`,
+    )}`,
+  );
+  if (result.record) {
+    print(`${style.dim('run')} ${result.record.id} ${statusColor(style, result.record.status)} ${style.dim(`alerts=${result.record.stats.alertsFired}`)}`);
+  } else {
+    print(style.dim('nothing to ingest; no run recorded'));
+  }
+  for (const failure of result.errors) print(style.yellow(`! ${failure.source}: ${failure.error}`));
+  return result.record?.status === 'failed' ? EXIT_FAILED : EXIT_OK;
+}
+
+async function cmdResearch(
+  app: AppConfig,
+  parsed: ParsedArgs,
+  logger: Logger,
+  deps: PipelineDeps,
+  style: Style,
+): Promise<number> {
+  const check = validateTokenId(flagString(parsed.flags, 'token'));
+  if (!check.tokenId) return fail(style, [check.error ?? 'invalid --token']);
+  if (!deps.createPairFetcher) {
+    console.error(style.red('error: no DexScreener fetcher wired into this build'));
+    return EXIT_FAILED;
+  }
+  const result = await runResearchOne(app, logger, deps, {
+    tokenId: check.tokenId,
+    fetchPairs: deps.createPairFetcher(app, logger),
+    skipLlm: llmDisabled(app, parsed),
+  });
+  const { record } = result;
+  print(
+    `${style.bold('research')} ${check.tokenId} ${style.dim(`mode=${app.routine.mode} run=${record.id}`)} ${statusColor(style, record.status)} ` +
+      style.dim(
+        `${result.outcome}${result.score ? ` score=${result.score.total.toFixed(0)} ${result.score.tier}` : ''} cost=$${record.stats.llmCostUsd.toFixed(4)}`,
+      ),
+  );
+  if (result.outcome === 'dispatched') {
+    print(style.dim('sent to the routine; its report is loaded by `ingest` once it is pushed'));
+  }
+  for (const failure of record.stats.sourceErrors) print(style.yellow(`! ${failure.source}: ${failure.error}`));
+  return result.outcome === 'failed' ? EXIT_FAILED : EXIT_OK;
 }
 
 async function cmdReport(
@@ -538,7 +611,6 @@ async function cmdCadence(
     const runs = await store.listRuns(RUN_HISTORY_LIMIT);
     const decision = decideCadence(runs, {
       mode: app.cadence.mode,
-      maxCostUsdPerDay: app.llm.maxCostUsdPerDay,
       nowMs,
     });
     for (const reason of decision.reasons) print(style.dim(reason));
@@ -640,6 +712,10 @@ export async function main(
         return await cmdOutcomes(app, parsed, logger, deps, style);
       case 'calibrate':
         return await cmdCalibrate(app, parsed, deps, style);
+      case 'ingest':
+        return await cmdIngest(app, parsed, logger, deps, style);
+      case 'research':
+        return await cmdResearch(app, parsed, logger, deps, style);
       default:
         print(HELP);
         return EXIT_CONFIG;

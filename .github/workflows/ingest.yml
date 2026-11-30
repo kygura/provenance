@@ -1,0 +1,94 @@
+name: Ingest routine reports
+
+# The research routine commits one file per token to research/reports/. This
+# loads those files into the database right after the push, so a report shows
+# on the dashboard and fires its alerts without waiting for the token to be in
+# a full run again (docs/research-routine.md). `cli.ts ingest` skips every file
+# whose token already has a report at least as new, so a push that touches one
+# file does not redo the rest, and re-running is harmless.
+#
+# Needs the database secrets only: no LLM key, no chain RPC. It scores each
+# report against the snapshot and chain analysis already stored for the token.
+# Alert delivery follows what is configured here (nothing, as written, so the
+# alerts are stored for the dashboard and brief but not pushed to a channel);
+# add TELEGRAM_*, DISCORD_WEBHOOK_URL or ALERT_WEBHOOK_URL to the env below to
+# deliver them like the pipeline does.
+#
+# A push made with the repository's own GITHUB_TOKEN does not start workflows.
+# The routine pushes as itself, which does.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'research/reports/**'
+  workflow_dispatch:
+    inputs:
+      since_hours:
+        description: 'Only files generated in the last N hours (blank = every file)'
+        type: string
+        default: ''
+
+# Its own group, not the lanes': a lane tick queued in `provenance-run` would
+# replace a pending ingest, and the report would wait for the next push. Ingest
+# writes only under its own run id, so running beside a lane is safe.
+concurrency:
+  group: provenance-ingest
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  ingest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+
+      - name: Cache Bun install
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Migrate database
+        run: bun run apps/worker/src/cli.ts migrate
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_AUTH_TOKEN: ${{ secrets.DATABASE_AUTH_TOKEN }}
+
+      # Inputs reach the shell as env vars, never as `${{ }}` inside the script
+      # (see run-lane.yml).
+      - name: Ingest reports
+        run: |
+          set -o pipefail
+          args=(ingest)
+          [ -n "$INPUT_SINCE_HOURS" ] && args+=(--since-hours "$INPUT_SINCE_HOURS")
+          bun run apps/worker/src/cli.ts "${args[@]}" 2>&1 | tee ingest.log
+        env:
+          INPUT_SINCE_HOURS: ${{ inputs.since_hours }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_AUTH_TOKEN: ${{ secrets.DATABASE_AUTH_TOKEN }}
+          REANALYSE_AFTER_HOURS: ${{ vars.REANALYSE_AFTER_HOURS }}
+          ALERT_SCORE_THRESHOLD: ${{ vars.ALERT_SCORE_THRESHOLD }}
+          ALERT_FILE_SINK: alerts.jsonl
+          LOG_LEVEL: ${{ vars.LOG_LEVEL }}
+
+      - name: Upload run artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ingest-${{ github.run_id }}
+          path: |
+            ingest.log
+            alerts.jsonl
+          if-no-files-found: ignore
+          retention-days: 7

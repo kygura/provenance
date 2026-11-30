@@ -7,7 +7,7 @@ import type { NextConfig } from 'next';
  * the server bundle or the build tries to trace its optional bindings.
  */
 const nextConfig: NextConfig = {
-  transpilePackages: ['@provenance/core', '@provenance/store'],
+  transpilePackages: ['@provenance/core', '@provenance/store', '@provenance/sources'],
   serverExternalPackages: ['@libsql/client'],
   // No eslint config lives in this workspace; lint runs from the repo root instead.
   eslint: { ignoreDuringBuilds: true },

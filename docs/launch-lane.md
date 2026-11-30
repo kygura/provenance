@@ -65,6 +65,11 @@ trending lists → any judged token on them → `expressed`, hours since verdict
                → trending research as before (reuses a launch-time report)
 ```
 
+With the research routine on (`docs/research-routine.md`), the fast check still
+runs on the API, but the full research of an anchored launch is sent to the
+routine instead of run inline; the watch entry keeps the fast verdict, and the
+report is used when the token trends.
+
 The launch lane runs before the trending lane in a full run, so the verdict at
 launch gets the LLM budget first. Both lanes share `LLM_MAX_COST_USD_PER_RUN`,
 and `LLM_MAX_COST_USD_PER_DAY` when set.

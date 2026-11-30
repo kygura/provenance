@@ -9,7 +9,7 @@ export type { DiscoveryResult, SourceError } from './discover';
 
 // Merge / triage
 export { mergeToSnapshots, filterSnapshots, triageOrder, splitLanes, SOURCE_PRECEDENCE, sourcePrecedence } from './merge';
-export type { DroppedSnapshot, FilterResult, Lanes } from './merge';
+export type { DroppedSnapshot, FilterResult, Lanes, NearMissSnapshot } from './merge';
 
 // Source implementations
 export { GeckoTerminalSource } from './geckoterminal';

@@ -10,6 +10,7 @@
   },
   "dependencies": {
     "@provenance/core": "workspace:*",
+    "@provenance/sources": "workspace:*",
     "@provenance/store": "workspace:*",
     "next": "^15.5.4",
     "react": "^19.1.0",

@@ -39,6 +39,15 @@ import type {
   WatchEntry,
 } from '@provenance/core';
 import { createLogger } from '@provenance/core';
+import type { RoutineConfig } from '@provenance/core';
+import type {
+  FireResult,
+  RoutineLoad,
+  RoutinePayload,
+  RoutineToken,
+  TriageCandidate,
+  TriageResult,
+} from '@provenance/research';
 import { createPairFetcher, type PairFetcher } from './outcomes';
 
 export interface DiscoveryResult {
@@ -49,6 +58,8 @@ export interface DiscoveryResult {
 export interface FilterResult {
   kept: TokenSnapshot[];
   dropped: { tokenId: string; reason: string }[];
+  /** Missed only liquidity, volume or the market-cap hard drop, within the fuzzy band. Absent = none. */
+  nearMiss?: { snapshot: TokenSnapshot; reasons: string[] }[];
 }
 
 /** Everything the worker borrows from its sibling packages, in one injectable object. */
@@ -71,6 +82,21 @@ export interface PipelineDeps {
   createResearcher(app: AppConfig, logger: Logger): ProvenanceResearcher;
   createAnchorChecker(app: AppConfig, logger: Logger): AnchorChecker;
   promptVersion: string;
+  /**
+   * Research routine (docs/research-routine.md). Optional: a harness without
+   * them treats RESEARCH_MODE as api.
+   */
+  loadRoutineReport?(dir: string, snapshot: TokenSnapshot, options: { maxAgeHours: number }): RoutineLoad;
+  /** `cli.ts ingest`: the same validation, on file text the caller already read. */
+  parseRoutineReport?(text: string, snapshot: TokenSnapshot, options: { maxAgeHours: number; now?: Date }): RoutineLoad;
+  routineToken?(snapshot: TokenSnapshot, chain: ChainAnalysis | undefined): RoutineToken;
+  routinePayloadText?(payload: RoutinePayload): { text: string; sent: string[]; dropped: string[] };
+  fireRoutine?(config: RoutineConfig, text: string): Promise<FireResult>;
+  /**
+   * Narrative triage of near-miss tokens (docs/fuzzy-filter.md): one batched
+   * call. Optional: a harness without it drops every near-miss.
+   */
+  triageNearMisses?(app: AppConfig, logger: Logger, candidates: readonly TriageCandidate[]): Promise<TriageResult>;
 
   // @provenance/store
   createStore(app: AppConfig): ProvenanceStore;
@@ -123,7 +149,18 @@ type SourcesModule = Pick<
   'discoverTrending' | 'mergeToSnapshots' | 'filterSnapshots' | 'triageOrder' | 'splitLanes' | 'fetchSocialTrending'
 >;
 type ChainModule = Pick<PipelineDeps, 'analyzeToken'>;
-type ResearchModule = Pick<PipelineDeps, 'collectEvidence' | 'createResearcher' | 'createAnchorChecker'> & {
+type ResearchModule = Pick<
+  PipelineDeps,
+  | 'collectEvidence'
+  | 'createResearcher'
+  | 'createAnchorChecker'
+  | 'loadRoutineReport'
+  | 'parseRoutineReport'
+  | 'routineToken'
+  | 'routinePayloadText'
+  | 'fireRoutine'
+  | 'triageNearMisses'
+> & {
   PROMPT_VERSION?: string;
 };
 type StoreModule = Pick<PipelineDeps, 'createStore' | 'seedDemoData'>;
@@ -187,6 +224,12 @@ export async function loadRuntimeDeps(): Promise<PipelineDeps> {
     createResearcher: research.createResearcher,
     createAnchorChecker: research.createAnchorChecker,
     promptVersion: research.PROMPT_VERSION ?? 'unknown',
+    loadRoutineReport: research.loadRoutineReport,
+    parseRoutineReport: research.parseRoutineReport,
+    routineToken: research.routineToken,
+    routinePayloadText: research.routinePayloadText,
+    fireRoutine: research.fireRoutine,
+    triageNearMisses: research.triageNearMisses,
     createStore: store.createStore,
     seedDemoData: store.seedDemoData,
     createPairFetcher,
