@@ -4,6 +4,7 @@ import {
   MAX_TOKENS_TRADED,
   RECENCY_HALF_LIFE_DAYS,
   earliness,
+  EARLINESS_CAP_MINUTES,
   matchSmartMoney,
   preferredChain,
   rankWallets,
@@ -61,8 +62,11 @@ describe('walletKey', () => {
 });
 
 describe('earliness and recency', () => {
-  test('earliness is 1 at launch, halves an hour in, and untimed counts 0.5', () => {
-    expect(earliness({ minutesAfterLaunch: 0 })).toBe(1);
+  test('earliness is capped for the first 15 minutes, halves an hour in, and untimed counts 0.5', () => {
+    expect(earliness({ minutesAfterLaunch: 0 })).toBeCloseTo(0.8, 10);
+    expect(earliness({ minutesAfterLaunch: 1 })).toBe(earliness({ minutesAfterLaunch: 0 }));
+    expect(earliness({ minutesAfterLaunch: EARLINESS_CAP_MINUTES })).toBe(earliness({ minutesAfterLaunch: 0 }));
+    expect(earliness({ minutesAfterLaunch: 30 })).toBeLessThan(earliness({ minutesAfterLaunch: 0 }));
     expect(earliness({ minutesAfterLaunch: 60 })).toBeCloseTo(0.5, 10);
     expect(earliness({})).toBe(0.5);
   });
@@ -174,9 +178,20 @@ describe('rankWallets', () => {
     });
     expect(first?.wallet).toBe('early');
     expect(first!.score).toBeGreaterThan(second!.score);
-    // Weight: fresh ~1.96, old ~1; earliness at 1 min ~0.98.
+    // Weight: fresh ~1.96, old ~1; earliness at 1 min is the 15-minute cap, 0.8.
     const expectedRaw = (winnerWeight(fresh, NOW) + winnerWeight(old, NOW)) * earliness({ minutesAfterLaunch: 1 });
     expect(first!.score).toBeCloseTo(expectedRaw * (2 / (10 + HIT_RATE_PRIOR)) * 10, 8);
+  });
+
+  test('a launch-block sniper and a picker 10 minutes in earn the same earliness', () => {
+    const out = rankWallets({
+      winners,
+      positions: [pos('sniper', 'A', 0), pos('sniper', 'B', 0), pos('picker', 'A', 10), pos('picker', 'B', 10)],
+      activity: [act('sniper', 10), act('picker', 10)],
+      now: NOW,
+    });
+    expect(out).toHaveLength(2);
+    expect(out[0]!.score).toBeCloseTo(out[1]!.score, 10);
   });
 
   test('one wallet that is both early buyer and top holder of a token counts that token once, at its best', () => {

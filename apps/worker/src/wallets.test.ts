@@ -9,6 +9,7 @@ import {
   infrastructureReason,
   walletsActivity,
   walletsBackfill,
+  walletsFunders,
   walletsImport,
   walletsRank,
   walletsShow,
@@ -495,5 +496,46 @@ describe('wallets rank and show', () => {
     expect(infrastructureReason('5tzFkiKscXHK5ZXCGbXZxdw7gTjjD1mBwuoFbhUvuAi9', 'solana')).toBe('cex:binance');
     expect(infrastructureReason('0x000000000000000000000000000000000000dEaD', 'base')).toBe('burn');
     expect(infrastructureReason('0xsomebody', 'ethereum')).toBeUndefined();
+  });
+});
+
+describe('wallets funders', () => {
+  const tracked = (wallet: string, score: number) => ({
+    wallet, chain: 'ethereum' as const, score, winnersHit: 2, tokens: [], status: 'tracked' as const, updatedAt: NOW.toISOString(),
+  });
+
+  function seeded(funders: Record<string, string | undefined>, hubs: string[] = []) {
+    const m = make();
+    m.store.trackedWallets = [tracked('0xa1', 3), tracked('0xa2', 2), tracked('0xb1', 1)];
+    const looked: string[][] = [];
+    m.ctx.deps.lookupFunders = async (_chain, addresses) => {
+      looked.push([...addresses]);
+      return new Map(addresses.map((a) => [a, funders[a]] as const));
+    };
+    m.ctx.deps.hubFunders = async () => new Set(hubs);
+    return { ...m, looked };
+  }
+
+  test('two wallets with one funder two hops up read as one operator; writes nothing', async () => {
+    const { ctx, store, lines, looked } = seeded({ '0xa1': '0xf1', '0xa2': '0xf2', '0xb1': '0xcex', '0xf1': '0xroot', '0xf2': '0xroot' }, ['0xcex']);
+    expect(await walletsFunders(ctx, {})).toBe(0);
+    expect(looked).toEqual([['0xa1', '0xa2', '0xb1'], ['0xf1', '0xf2', '0xcex']]);
+    const out = lines.join('\n');
+    expect(out).toContain('shared funder 0xroot: wallets #1, #2');
+    expect(out).not.toContain('#3 read');
+    expect(out).toContain('1 hub funder(s) ignored');
+    expect(store.calls).not.toContain('replaceTrackedWallets');
+  });
+
+  test('a shared exchange funder links nobody', async () => {
+    const { ctx, lines } = seeded({ '0xa1': '0xcex', '0xa2': '0xcex', '0xb1': undefined }, ['0xcex']);
+    await walletsFunders(ctx, { top: 3 });
+    expect(lines.join('\n')).toContain('no shared funder');
+  });
+
+  test('--wallet picks wallets by address, case-insensitively', async () => {
+    const { ctx, looked } = seeded({ '0xa2': '0xx', '0xb1': '0xx' });
+    await walletsFunders(ctx, { wallet: '0xA2, 0xb1' });
+    expect(looked[0]).toEqual(['0xa2', '0xb1']);
   });
 });

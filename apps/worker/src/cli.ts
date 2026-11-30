@@ -56,6 +56,7 @@ import {
   realHistory,
   walletsActivity,
   walletsBackfill,
+  walletsFunders,
   walletsImport,
   walletsRank,
   walletsShow,
@@ -108,7 +109,8 @@ commands:
                            saved under a "manual" run; a routine report arrives through ingest
   wallets <sub>            wallet crossover, manual and evidence-only (docs/wallets.md):
                            import <file> | backfill [--token id] [--limit N] | activity [--max N] [--refresh]
-                           | rank | show [--top N] [--wallet addr]; each takes --dry-run
+                           | rank | show [--top N] [--wallet addr] | funders [--top N] [--wallet a,b]
+                           (read-only: do the top wallets share a funder?); each takes --dry-run
   help, version
 
 options:
@@ -128,8 +130,8 @@ options:
   --since-hours N          ingest: skip files generated more than N hours ago
   --format table|json|markdown
   --token <chain:address>  wallets backfill: just this winner
-  --max N, --top N         wallets activity: wallets measured; wallets show: rows printed
-  --wallet <address>       wallets show: one wallet and the winners it hit
+  --max N, --top N         wallets activity: wallets measured; wallets show/funders: rows
+  --wallet <address>       wallets show: one wallet and the winners it hit; funders: a,b,…
   --json                   calibrate: print the report as JSON
   --verbose, -v            debug logging
   --no-color               disable ANSI colour (also honoured: NO_COLOR)
@@ -611,7 +613,7 @@ async function cmdCalibrate(app: AppConfig, parsed: ParsedArgs, deps: PipelineDe
 /** `wallets <sub>`: manual, evidence-only; see wallets.ts. Network reads are `createPairFetcher` and the chain history fetchers. */
 async function cmdWallets(app: AppConfig, parsed: ParsedArgs, logger: Logger, deps: PipelineDeps, style: Style): Promise<number> {
   const [sub, file] = parsed.positionals;
-  const subs = ['import', 'backfill', 'activity', 'rank', 'show'];
+  const subs = ['import', 'backfill', 'activity', 'rank', 'show', 'funders'];
   if (!sub || !subs.includes(sub)) return fail(style, [`wallets needs one of: ${subs.join(', ')}`]);
   const numbers: Partial<Record<'limit' | 'max' | 'top', number>> = {};
   const errors: string[] = [];
@@ -649,6 +651,8 @@ async function cmdWallets(app: AppConfig, parsed: ParsedArgs, logger: Logger, de
         return await walletsActivity(ctx, flags);
       case 'rank':
         return await walletsRank(ctx);
+      case 'funders':
+        return await walletsFunders(ctx, flags);
       default:
         return await walletsShow(ctx, flags);
     }

@@ -31,8 +31,10 @@ how many distinct tokens it bought in a window (`wallets activity`), and:
   is `excluded` as `spray` whatever it hit. Routers, exchanges, pools,
   bonding curves and burn addresses (`labels.ts`) are `excluded` with their
   label.
-- **Earliness** is `1 / (1 + minutesAfterLaunch / 60)`: 1 at launch, 0.5 an
-  hour in. A top-holder position with no timing counts 0.5.
+- **Earliness** is `1 / (1 + max(15, minutesAfterLaunch) / 60)`: 0.8 for any
+  entry in the first 15 minutes, 0.5 an hour in. The cap
+  (`EARLINESS_CAP_MINUTES`) stops launch-block snipers outranking pickers on
+  speed alone. A top-holder position with no timing counts 0.5.
 - **Recency weight**: a winner counts `1 + 0.5 ** (ageDays / 180)`, so fresh
   winners count up to 2 and established ones 1. A winner with no known launch
   counts 1.
@@ -58,6 +60,12 @@ them runs in a scheduled workflow.
     bun run apps/worker/src/cli.ts wallets activity [--max 300]
     bun run apps/worker/src/cli.ts wallets rank
     bun run apps/worker/src/cli.ts wallets show [--top 50] [--wallet <addr>]
+    bun run apps/worker/src/cli.ts wallets funders [--top 10] [--wallet <a,b>]
+
+`funders` is read-only. It traces who first funded each of the top tracked
+wallets, and who funded those funders, and prints any group of wallets that
+share a non-hub source: one operator counted as several picks. About two
+Etherscan calls per address per hop.
 
 1. **import**: reads a JSON array of `{chain, address, symbol, launchedAt?,
    note?}`. Each entry is checked against DexScreener and refused (printed,

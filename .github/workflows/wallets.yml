@@ -2,7 +2,8 @@ name: Wallets
 
 # The wallet crossover's manual steps (docs/wallets.md), run where the keys
 # already live. Order: import -> backfill -> activity -> rank; show prints the
-# result. Nothing here is scheduled: the pipeline only reads tracked_wallets,
+# result; funders checks whether the top wallets share a funder (read-only).
+# Nothing here is scheduled: the pipeline only reads tracked_wallets,
 # which stays empty until `rank` writes it.
 #
 # `cli.ts wallets` migrates the database first, even on a dry run. A dry
@@ -21,6 +22,7 @@ on:
           - activity
           - rank
           - show
+          - funders
       dry_run:
         description: 'Compute and print, write nothing'
         type: boolean
@@ -42,11 +44,11 @@ on:
         type: string
         default: ''
       top:
-        description: 'show: rows to print (default 50)'
+        description: 'show: rows to print (default 50); funders: wallets traced (default 10)'
         type: string
         default: ''
       wallet:
-        description: 'show: one wallet address'
+        description: 'show: one wallet address; funders: comma-separated addresses'
         type: string
         default: ''
 
