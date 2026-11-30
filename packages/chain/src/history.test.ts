@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, test } from 'bun:test';
 import {
   fetchEvmEarlyBuyers,
+  fetchEvmEarlyBuyersAlchemy,
   fetchEvmWalletActivity,
   fetchSolanaEarlyBuyers,
   fetchSolanaTopHolders,
@@ -176,7 +177,7 @@ describe('Etherscan free-tier refusal', () => {
     expect(f.seen.filter((u) => u.host === 'eth.blockscout.com')).toHaveLength(2);
     expect(f.seen.filter((u) => u.host === 'eth.blockscout.com').every((u) => !u.searchParams.has('apikey'))).toBe(true);
     expect(notes).toEqual([]);
-    expect(getRequestCounts()).toEqual({ etherscan: 1, blockscout: 2 });
+    expect(getRequestCounts()).toEqual({ etherscan: 1, blockscout: 2, alchemy: 0 });
   });
 });
 
@@ -472,5 +473,191 @@ describe('fetchSolanaTopHolders', () => {
     const notes: string[] = [];
     expect(await fetchSolanaTopHolders({ mint: MINT, rpcUrl: 'https://rpc.test/', transport, notes, rateLimitMs: 0 })).toEqual([]);
     expect(notes[0]).toContain('getTokenLargestAccounts failed');
+  });
+});
+
+describe('fetchEvmEarlyBuyersAlchemy', () => {
+  const AKEY = 'ALCHKEY-abc123';
+  const ZERO = '0x0000000000000000000000000000000000000000';
+  const CONTRACT = '0xc000000000000000000000000000000000000001'; // pool
+  const CONTRACT2 = '0xc000000000000000000000000000000000000002'; // router
+  const EOA1 = '0xe000000000000000000000000000000000000001';
+  const EOA2 = '0xe000000000000000000000000000000000000002';
+  const EOA3 = '0xe000000000000000000000000000000000000003';
+  const DELEGATED = '0xe000000000000000000000000000000000000004';
+  const CODE: Record<string, string> = {
+    [CONTRACT]: '0x6080',
+    [CONTRACT2]: '0x6080',
+    [EOA1]: '0x',
+    [EOA2]: '0x',
+    [EOA3]: '0x',
+    [DELEGATED]: '0xef0100aabbccddeeff',
+  };
+  const iso = (offsetSeconds: number) => new Date((T0 + offsetSeconds) * 1000).toISOString();
+  const row = (from: string, to: string, offset: number) => ({ from, to, blockNum: '0xa79a1a', metadata: { blockTimestamp: iso(offset) } });
+
+  /** Fake Alchemy: transfer pages by pageKey, batched eth_getCode from CODE. */
+  function alchemy(pages: Record<string, { transfers: unknown[]; pageKey?: string }>) {
+    const calls: { url: URL; body: any }[] = [];
+    const impl = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+      const body = JSON.parse(String(init?.body));
+      calls.push({ url, body });
+      if (Array.isArray(body)) {
+        return Response.json(body.map((c: any) => ({ jsonrpc: '2.0', id: c.id, result: CODE[c.params[0]] ?? '0x' })));
+      }
+      const key = body.params[0].pageKey ?? 'first';
+      return Response.json({ jsonrpc: '2.0', id: body.id, result: pages[key] });
+    }) as typeof fetch;
+    return { impl, calls };
+  }
+  const transferCalls = (c: { url: URL; body: any }[]) => c.filter((x) => !Array.isArray(x.body));
+  const codeCalls = (c: { url: URL; body: any }[]) => c.filter((x) => Array.isArray(x.body));
+
+  const run = (f: ReturnType<typeof alchemy>, extra: Record<string, unknown> = {}) => {
+    const notes: string[] = [];
+    const out = fetchEvmEarlyBuyersAlchemy({ chain: 'base', token: TOKEN, alchemyApiKey: AKEY, notes, fetchImpl: f.impl, rateLimitMs: 0, retryMs: [0, 0, 0], ...extra });
+    return out.then((result) => ({ result, notes }));
+  };
+
+  test('classifies buys by code: contract to EOA counts; mint, contract recipient and EOA to EOA do not', async () => {
+    const f = alchemy({
+      first: {
+        transfers: [
+          row(ZERO, EOA1, 0), // mint
+          row(CONTRACT, CONTRACT2, 10), // contract recipient
+          row(EOA1, EOA2, 20), // wallet to wallet
+          row(CONTRACT, EOA1, 60),
+          row(CONTRACT2, EOA2, 120),
+          row(CONTRACT, EOA1, 180), // repeat buyer: one position
+          row(CONTRACT, DELEGATED, 240), // EIP-7702 account is an EOA
+          row(CONTRACT, ZERO, 250), // burn
+          row(CONTRACT, TOKEN, 260), // tax collection
+        ],
+      },
+    });
+    const { result, notes } = await run(f);
+    expect(result.positions.map((p) => [p.wallet, p.rank])).toEqual([
+      [EOA1, 1],
+      [EOA2, 2],
+      [DELEGATED, 3],
+    ]);
+    expect(result.positions[0]?.role).toBe('early-buyer');
+    expect(result.positions[0]?.tokenId).toBe(`base:${TOKEN}`);
+    expect(result.launchedAt).toBe(iso(60));
+    expect(notes).toEqual([]);
+    // One transfers call, one getCode batch.
+    expect(transferCalls(f.calls)).toHaveLength(1);
+    expect(codeCalls(f.calls)).toHaveLength(1);
+    const batch = codeCalls(f.calls)[0]?.body as { method: string; params: string[] }[];
+    expect(batch.every((c) => c.method === 'eth_getCode' && c.params[1] === 'latest')).toBe(true);
+    expect(batch.map((c) => c.params[0])).not.toContain(ZERO);
+    expect(new Set(batch.map((c) => c.params[0])).size).toBe(batch.length);
+  });
+
+  test('sends the documented request: URL map, params and no pageKey on page one', async () => {
+    const f = alchemy({ first: { transfers: [row(CONTRACT, EOA1, 0)] } });
+    await run(f);
+    const first = transferCalls(f.calls)[0];
+    expect(first?.url.href).toBe(`https://base-mainnet.g.alchemy.com/v2/${AKEY}`);
+    expect(first?.body.method).toBe('alchemy_getAssetTransfers');
+    expect(first?.body.params).toEqual([
+      { fromBlock: '0x0', toBlock: 'latest', contractAddresses: [TOKEN], category: ['erc20'], order: 'asc', withMetadata: true, excludeZeroValue: true, maxCount: '0x3e8' },
+    ]);
+    const eth = alchemy({ first: { transfers: [] } });
+    await fetchEvmEarlyBuyersAlchemy({ chain: 'ethereum', token: TOKEN, alchemyApiKey: AKEY, notes: [], fetchImpl: eth.impl, rateLimitMs: 0 });
+    expect(eth.calls[0]?.url.host).toBe('eth-mainnet.g.alchemy.com');
+  });
+
+  test('pages with pageKey until the limit or the page cap; one getCode batch per page', async () => {
+    const pages = {
+      first: { transfers: [row(CONTRACT, EOA1, 0), row(CONTRACT, EOA2, 30)], pageKey: 'k2' },
+      k2: { transfers: [row(CONTRACT, EOA2, 60), row(CONTRACT, EOA3, 90)], pageKey: 'k3' },
+      k3: { transfers: [row(CONTRACT, DELEGATED, 120)] },
+    };
+    const f = alchemy(pages);
+    const all = await run(f);
+    expect(all.result.positions.map((p) => p.wallet)).toEqual([EOA1, EOA2, EOA3, DELEGATED]);
+    expect(transferCalls(f.calls).map((c) => c.body.params[0].pageKey)).toEqual([undefined, 'k2', 'k3']);
+    expect(codeCalls(f.calls)).toHaveLength(3);
+
+    const capped = alchemy(pages);
+    const two = await run(capped, { maxPages: 2 });
+    expect(two.result.positions.map((p) => p.wallet)).toEqual([EOA1, EOA2, EOA3]);
+    expect(transferCalls(capped.calls)).toHaveLength(2);
+
+    const limited = alchemy(pages);
+    const one = await run(limited, { limit: 2 });
+    expect(one.result.positions.map((p) => p.wallet)).toEqual([EOA1, EOA2]);
+    expect(transferCalls(limited.calls)).toHaveLength(1);
+  });
+
+  test('minutesAfterLaunch comes from the block timestamps, relative to the first buy', async () => {
+    const f = alchemy({ first: { transfers: [row(ZERO, EOA3, -3600), row(CONTRACT, EOA1, 0), row(CONTRACT, EOA2, 90)] } });
+    const { result } = await run(f);
+    expect(result.launchedAt).toBe(iso(0));
+    expect(result.positions.map((p) => p.minutesAfterLaunch)).toEqual([0, 1.5]);
+    expect(result.positions[1]?.firstBuyAt).toBe(iso(90));
+  });
+
+  test('a getCode batch is chunked at 20 addresses (the free tier meters compute units per second)', async () => {
+    const wallets = Array.from({ length: 120 }, (_, i) => `0x${(i + 1).toString(16).padStart(40, '0')}`);
+    const f = alchemy({ first: { transfers: wallets.map((w, i) => row(CONTRACT, w, i)) } });
+    await run(f, { limit: 500 });
+    expect(codeCalls(f.calls).map((c) => (c.body as unknown[]).length)).toEqual([20, 20, 20, 20, 20, 20, 1]);
+  });
+
+  test('the key never reaches a note: transport errors, HTTP errors and RPC errors', async () => {
+    const throwing = (async (input: string | URL | Request) => {
+      throw new Error(`connect failed for ${String(input)}`);
+    }) as unknown as typeof fetch;
+    const a = await run({ impl: throwing, calls: [] });
+    expect(a.result).toEqual({ positions: [] });
+    expect(a.notes.join('\n')).toContain('Alchemy request failed');
+
+    let tries = 0;
+    const http = (async () => {
+      tries += 1;
+      return new Response('nope', { status: 429 });
+    }) as unknown as typeof fetch;
+    const b = await run({ impl: http, calls: [] });
+    expect(tries).toBe(4); // first call plus three backoff retries
+    expect(b.notes[0]).toBe('Alchemy answered HTTP 429 after 3 retries.');
+
+    const rpcError = (async () => Response.json({ jsonrpc: '2.0', id: 1, error: { message: `bad key ${AKEY}` } })) as unknown as typeof fetch;
+    const c = await run({ impl: rpcError, calls: [] });
+    expect(c.notes[0]).toContain('Alchemy said');
+
+    for (const notes of [a.notes, b.notes, c.notes]) expect(notes.join('\n')).not.toContain(AKEY);
+    expect(c.notes[0]).toContain('<redacted>');
+  });
+
+  test('an unsupported chain or a missing key is a note and nothing is requested', async () => {
+    const f = alchemy({ first: { transfers: [] } });
+    const notes: string[] = [];
+    expect(await fetchEvmEarlyBuyersAlchemy({ chain: 'solana', token: TOKEN, alchemyApiKey: AKEY, notes, fetchImpl: f.impl })).toEqual({ positions: [] });
+    expect(await fetchEvmEarlyBuyersAlchemy({ chain: 'base', token: TOKEN, alchemyApiKey: ' ', notes, fetchImpl: f.impl })).toEqual({ positions: [] });
+    expect(notes).toHaveLength(2);
+    expect(notes.join('\n')).not.toContain(AKEY);
+    expect(f.calls).toHaveLength(0);
+  });
+
+  test('counts every request under alchemy and resets', async () => {
+    const f = alchemy({
+      first: { transfers: [row(CONTRACT, EOA1, 0)], pageKey: 'k2' },
+      k2: { transfers: [row(CONTRACT, EOA2, 30)] },
+    });
+    await run(f);
+    expect(getRequestCounts()).toEqual({ etherscan: 0, blockscout: 0, alchemy: f.calls.length });
+    expect(f.calls).toHaveLength(4);
+    resetHistoryState();
+    expect(getRequestCounts().alchemy).toBe(0);
+  });
+
+  test('no qualifying buy is a note, not an error', async () => {
+    const f = alchemy({ first: { transfers: [row(ZERO, EOA1, 0)] } });
+    const { result, notes } = await run(f);
+    expect(result).toEqual({ positions: [] });
+    expect(notes).toHaveLength(1);
   });
 });

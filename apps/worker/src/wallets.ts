@@ -41,7 +41,7 @@ import {
   lookupAddress,
   RpcClient,
 } from '@provenance/chain';
-import { evmHistoryNeedsKey, getRequestCounts, resetHistoryState } from '@provenance/chain/history';
+import { evmHistoryNeedsKey, fetchEvmEarlyBuyersAlchemy, getRequestCounts, resetHistoryState } from '@provenance/chain/history';
 import { parseDexScreenerPairs } from '@provenance/sources';
 import type { PairFetcher } from './outcomes';
 
@@ -60,6 +60,7 @@ export interface WalletsDeps {
   fetchPairs: PairFetcher;
   history: {
     fetchEvmEarlyBuyers: typeof fetchEvmEarlyBuyers;
+    fetchEvmEarlyBuyersAlchemy: typeof fetchEvmEarlyBuyersAlchemy;
     fetchSolanaEarlyBuyers: typeof fetchSolanaEarlyBuyers;
     fetchSolanaTopHolders: typeof fetchSolanaTopHolders;
     fetchWalletActivity: typeof fetchWalletActivity;
@@ -111,6 +112,7 @@ export async function rpcContractCheck(app: AppConfig, chain: Chain, addresses: 
 
 export const realHistory: WalletsDeps['history'] = {
   fetchEvmEarlyBuyers,
+  fetchEvmEarlyBuyersAlchemy,
   fetchSolanaEarlyBuyers,
   fetchSolanaTopHolders,
   fetchWalletActivity,
@@ -134,19 +136,21 @@ export interface WalletsFlags {
 }
 
 const SOLANA_SKIP = 'solana skipped: HELIUS_API_KEY not set';
+const BASE_ACTIVITY_SKIP = 'base: activity not measured (Base wallets stay unranked)';
 
 /** One line: approximate explorer requests this command sent, per host. */
 function printRequestCounts(print: (line: string) => void): void {
   const counts = getRequestCounts();
-  print(`explorer requests (approx): etherscan ${counts.etherscan}, blockscout ${counts.blockscout}`);
+  print(`explorer requests (approx): etherscan ${counts.etherscan}, blockscout ${counts.blockscout}, alchemy ${counts.alchemy}`);
 }
 
 /** Which key a chain needs, and whether we have it. Undefined = no reader for that chain at all. */
 function keyStatus(app: AppConfig, chain: Chain): { ok: boolean; message: string } | undefined {
   if (chain === 'solana') return { ok: Boolean(app.heliusApiKey?.trim()), message: SOLANA_SKIP };
   if (ETHERSCAN_CHAIN_IDS[chain] !== undefined) {
-    // Base is read from Blockscout, which needs no key.
-    return { ok: !evmHistoryNeedsKey(chain) || Boolean(app.etherscanApiKey?.trim()), message: `${chain} skipped: ETHERSCAN_API_KEY not set` };
+    // Base is read through Alchemy when its key is set, else from Blockscout, which needs no key.
+    const alchemy = chain === 'base' && Boolean(app.alchemyApiKey?.trim());
+    return { ok: alchemy || !evmHistoryNeedsKey(chain) || Boolean(app.etherscanApiKey?.trim()), message: `${chain} skipped: ETHERSCAN_API_KEY not set` };
   }
   return undefined;
 }
@@ -324,6 +328,16 @@ export async function walletsBackfill(ctx: WalletsContext, flags: WalletsFlags):
             ...(await ctx.deps.history.fetchSolanaTopHolders({ mint: winner.address, rpcUrl: rpc, notes, pools: token?.pools ?? [] })),
           );
         } else notes.push('top holders not read: no Solana RPC endpoint configured.');
+      } else if (winner.chain === 'base' && app.alchemyApiKey?.trim()) {
+        const early = await ctx.deps.history.fetchEvmEarlyBuyersAlchemy({
+          chain: winner.chain,
+          token: winner.address,
+          alchemyApiKey: app.alchemyApiKey,
+          notes,
+          limit,
+        });
+        positions.push(...early.positions);
+        launchedAt = early.launchedAt;
       } else {
         const early = await ctx.deps.history.fetchEvmEarlyBuyers({
           chain: winner.chain,
@@ -412,7 +426,7 @@ export async function walletsActivity(ctx: WalletsContext, flags: WalletsFlags):
   const contracts = new Set<string>();
   const check = ctx.deps.isContract ?? ((chain: Chain, addresses: readonly string[]) => rpcContractCheck(app, chain, addresses));
   for (const chain of new Set(todo.map((c) => c.chain))) {
-    if (!isEvm(chain) || !keyStatus(app, chain)?.ok) continue;
+    if (!isEvm(chain) || chain === 'base' || !keyStatus(app, chain)?.ok) continue;
     const addresses = todo.filter((c) => c.chain === chain).map((c) => c.wallet.toLowerCase());
     try {
       for (const address of await check(chain, addresses)) contracts.add(walletKey(chain, address));
@@ -423,6 +437,12 @@ export async function walletsActivity(ctx: WalletsContext, flags: WalletsFlags):
   let contractRows = 0;
 
   for (const candidate of todo) {
+    if (candidate.chain === 'base') {
+      // Base early buyers are read from the chain, which has no per-wallet history: no request, no row.
+      skip.say(BASE_ACTIVITY_SKIP);
+      skipped += 1;
+      continue;
+    }
     const keys = keyStatus(app, candidate.chain);
     if (!keys || !keys.ok) {
       skip.say(keys ? keys.message : `${candidate.chain} skipped: no activity reader for this chain`);
@@ -465,7 +485,7 @@ export async function walletsActivity(ctx: WalletsContext, flags: WalletsFlags):
   print(
     `${ctx.dryRun ? 'dry run: ' : ''}measured ${rows.length} of ${todo.length} wallet(s)` +
       `${contractRows > 0 ? `, ${contractRows} contract(s) recorded as excluded without an explorer call` : ''}` +
-      `${skipped > 0 ? `, ${skipped} skipped for a missing key` : ''}${failed > 0 ? `, ${failed} failed` : ''}${ctx.dryRun ? '; nothing written' : ''}`,
+      `${skipped > 0 ? `, ${skipped} skipped` : ''}${failed > 0 ? `, ${failed} failed` : ''}${ctx.dryRun ? '; nothing written' : ''}`,
   );
   printRequestCounts(print);
   return 0;
