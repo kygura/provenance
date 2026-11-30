@@ -125,7 +125,7 @@ is fatigued"). The report tests that curve:
 ## Applying a suggestion
 
 Never automatic. Copy the `apply:` line from the report into the
-environment of the workflow that scores (`provenance.yml`, `launches.yml`):
+environment of the workflow that scores (`provenance.yml`, via `run-lane.yml`):
 
 ```
 SCORE_WEIGHTS='{"recycling":0.25,"memetic":0.15,"distribution":0.25,"liquidity":0.15,"momentum":0.05,"authenticity":0.15}'

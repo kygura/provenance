@@ -1,5 +1,6 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { NextResponse } from 'next/server';
+import { CHAINS, normalizeChain } from '@provenance/core';
 
 /**
  * Server-side only. Gate and GitHub dispatch for the run controls.
@@ -103,11 +104,26 @@ export async function dispatchWorkflow(
 
 export const TOKEN_ID_RE = /^[a-z0-9-]+:[A-Za-z0-9]+$/;
 
-/** Repository variables the settings panel may change, with allowed values and the default when unset. */
+type EnumSetting = { kind: 'enum'; values: readonly string[]; fallback: string };
+type IntSetting = { kind: 'int'; min: number; max: number; fallback: string };
+type ChainsSetting = { kind: 'chains'; fallback: string };
+
+/**
+ * Repository variables the settings panel may change, with allowed values and the value a run
+ * uses when the variable is unset. Fallbacks match the worker's defaults in packages/core/src/config.ts
+ * (an empty PROVENANCE_CHAINS means every chain the feeds return).
+ */
 export const SETTINGS = {
-  CADENCE_MODE: { values: ['peak', 'elevated', 'base', 'auto'], fallback: 'peak' },
-  RESEARCH_MODE: { values: ['api-then-routine', 'api', 'routine', 'routine-then-api'], fallback: 'api-then-routine' },
-} as const;
+  CADENCE_MODE: { kind: 'enum', values: ['peak', 'elevated', 'base', 'auto'], fallback: 'peak' },
+  RESEARCH_MODE: {
+    kind: 'enum',
+    values: ['api-then-routine', 'api', 'routine', 'routine-then-api'],
+    fallback: 'api-then-routine',
+  },
+  MIN_LIQUIDITY_USD: { kind: 'int', min: 1_000, max: 10_000_000, fallback: '25000' },
+  MAX_MARKET_CAP_USD: { kind: 'int', min: 100_000, max: 10_000_000_000, fallback: '30000000' },
+  PROVENANCE_CHAINS: { kind: 'chains', fallback: '' },
+} as const satisfies Record<string, EnumSetting | IntSetting | ChainsSetting>;
 
 export type SettingName = keyof typeof SETTINGS;
 
@@ -115,8 +131,58 @@ export function isSettingName(name: unknown): name is SettingName {
   return typeof name === 'string' && Object.prototype.hasOwnProperty.call(SETTINGS, name);
 }
 
+/** The scannable chains: core's list without the `unknown` bucket, in core's order. */
+const SCANNABLE_CHAINS = CHAINS.filter((c) => c !== 'unknown');
+
+/**
+ * Validates `value` for `name` and returns its canonical stored form, or undefined when invalid.
+ * Enums: exact match. Integers: digits only (a number or numeric string), within range.
+ * Chains: comma-separated (or an array), each entry resolved through core's normalizeChain and
+ * stored as canonical names, de-duplicated, in core's order; empty is valid (every chain).
+ */
+export function normalizeSettingValue(name: SettingName, value: unknown): string | undefined {
+  const def: EnumSetting | IntSetting | ChainsSetting = SETTINGS[name];
+  switch (def.kind) {
+    case 'enum':
+      return typeof value === 'string' && def.values.includes(value) ? value : undefined;
+    case 'int': {
+      const text = typeof value === 'number' && Number.isSafeInteger(value) ? String(value) : value;
+      if (typeof text !== 'string' || !/^\d{1,12}$/.test(text.trim())) return undefined;
+      const n = Number(text.trim());
+      return n >= def.min && n <= def.max ? String(n) : undefined;
+    }
+    case 'chains': {
+      const parts = Array.isArray(value) ? value : typeof value === 'string' ? value.split(',') : undefined;
+      if (!parts) return undefined;
+      const picked = new Set<string>();
+      for (const part of parts) {
+        if (typeof part !== 'string') return undefined;
+        const raw = part.trim();
+        if (!raw) continue;
+        const chain = normalizeChain(raw);
+        if (chain === 'unknown') return undefined;
+        picked.add(chain);
+      }
+      return SCANNABLE_CHAINS.filter((c) => picked.has(c)).join(',');
+    }
+  }
+}
+
 export function isSettingValue(name: SettingName, value: unknown): boolean {
-  return typeof value === 'string' && (SETTINGS[name].values as readonly string[]).includes(value);
+  return normalizeSettingValue(name, value) !== undefined;
+}
+
+/** Human-readable statement of what a setting accepts, for 400 responses. */
+export function describeSetting(name: SettingName): string {
+  const def: EnumSetting | IntSetting | ChainsSetting = SETTINGS[name];
+  switch (def.kind) {
+    case 'enum':
+      return `one of ${def.values.join(', ')}`;
+    case 'int':
+      return `an integer from ${def.min} to ${def.max}`;
+    case 'chains':
+      return `a comma-separated list of ${SCANNABLE_CHAINS.join(', ')} (empty means every chain)`;
+  }
 }
 
 function githubHeaders(): Record<string, string> {
@@ -187,6 +253,21 @@ export async function setActionsVariable(
       });
     }
     if (res.status === 204 || res.status === 201) return { ok: true };
+    return { ok: false, ...(await failure(res)) };
+  } catch {
+    return { ok: false, status: 502, message: 'Could not reach the GitHub API.' };
+  }
+}
+
+/** Deletes a repository variable so the worker falls back to its code default. 404 (already unset) counts as success. */
+export async function deleteActionsVariable(name: SettingName): Promise<{ ok: true } | ({ ok: false } & GithubFailure)> {
+  try {
+    const res = await fetch(`https://api.github.com/repos/${repoName()}/actions/variables/${name}`, {
+      method: 'DELETE',
+      headers: githubHeaders(),
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (res.status === 204 || res.status === 404) return { ok: true };
     return { ok: false, ...(await failure(res)) };
   } catch {
     return { ok: false, status: 502, message: 'Could not reach the GitHub API.' };

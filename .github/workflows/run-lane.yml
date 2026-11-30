@@ -1,7 +1,7 @@
 name: Run lane
 
-# The one job both lanes run. provenance.yml (full run) and launches.yml
-# (launch lane) only choose when it fires and with which inputs; every secret
+# The pipeline job. provenance.yml (the hourly full run, which also judges new
+# launches) only chooses when it fires and with which inputs; every secret
 # and variable the worker reads is forwarded here and nowhere else. The model
 # vars (LLM_*_MODEL) take `provider:model`, so switching vendor is a repo-var
 # change plus that provider's secret. With ANTHROPIC_API_KEY set every role
@@ -183,7 +183,8 @@ jobs:
           MAX_MARKET_CAP_USD: ${{ vars.MAX_MARKET_CAP_USD }}
           REANALYSE_AFTER_HOURS: ${{ vars.REANALYSE_AFTER_HOURS }}
           ALERT_SCORE_THRESHOLD: ${{ vars.ALERT_SCORE_THRESHOLD }}
-          PROVENANCE_CHAINS: ${{ vars.PROVENANCE_CHAINS }}
+          # Owner's chains unless the dashboard (repo variable) says otherwise.
+          PROVENANCE_CHAINS: ${{ vars.PROVENANCE_CHAINS || 'solana,ethereum,base' }}
           # Launch lane
           LAUNCHES_LOOKBACK_HOURS: ${{ vars.LAUNCHES_LOOKBACK_HOURS }}
           LAUNCHES_MAX_CATALOG_PER_RUN: ${{ vars.LAUNCHES_MAX_CATALOG_PER_RUN }}

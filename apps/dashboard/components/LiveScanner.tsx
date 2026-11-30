@@ -10,6 +10,15 @@ import type { ScannedRow } from '@/lib/data';
 
 const POLL_MS = 30_000;
 
+/** $25k, $1.5M, $30M: whole-number friendly, unlike usd()'s fixed decimals. */
+function compactUsd(v: number): string {
+  const fmt = (n: number, unit: string) => `$${Number(n.toFixed(2))}${unit}`;
+  if (v >= 1e9) return fmt(v / 1e9, 'B');
+  if (v >= 1e6) return fmt(v / 1e6, 'M');
+  if (v >= 1e3) return fmt(v / 1e3, 'k');
+  return `$${v}`;
+}
+
 const STATUS: Record<LiveStatus, { label: string; glyph: string; color: string }> = {
   kept: { label: 'kept', glyph: '✓', color: 'var(--color-good)' },
   'near-miss': { label: 'near-miss', glyph: '≈', color: 'var(--color-warning)' },
@@ -162,6 +171,12 @@ export function LiveScanner() {
         </div>
       </div>
 
+      {data?.effective && (
+        <p className="num border-b border-hair px-3 py-1.5 text-[11px] text-ink-muted">
+          chains: {data.effective.chains.length ? data.effective.chains.join(', ') : 'all'} · min liq{' '}
+          {compactUsd(data.effective.minLiquidityUsd)} · mcap cap {compactUsd(data.effective.maxMarketCapUsd)}
+        </p>
+      )}
       {error && (
         <p role="alert" className="border-b border-hair px-3 py-2 text-[12px] text-critical">
           {error}

@@ -108,7 +108,7 @@ options:
   --run <id>               report: which run (default: the latest)
   --status active|expressed|dormant|dismissed   watchlist: filter by status
   --verdict anchored|forced|unclear            watchlist: filter by verdict
-  --lane launches          run: the launch lane only (the 30-minute cadence)
+  --lane launches          run: the launch lane only (a full run includes it)
   --token chain:address    research: the token to research
   --research-mode MODE     research: api | api-then-routine | routine | routine-then-api
   --dir PATH               ingest: reports directory (default ROUTINE_REPORTS_DIR or research/reports)

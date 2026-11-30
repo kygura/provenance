@@ -33,7 +33,7 @@ reads.
 ## Flow
 
 ```
-every 30 min (launches.yml, `run --lane launches`)
+every full run, first (provenance.yml, hourly; `run --lane launches` runs it alone)
 
 factory PairCreated / PoolCreated, last 6h
         │
@@ -230,7 +230,7 @@ without saying so.
 ## Commands
 
 ```bash
-bun run apps/worker/src/cli.ts run --lane launches      # what the 30-minute cron runs
+bun run apps/worker/src/cli.ts run --lane launches      # the launch lane alone (a full run includes it)
 bun run apps/worker/src/cli.ts launches                 # launch source only, with market-gate results
 bun run apps/worker/src/cli.ts watchlist                # every verdict, and each verdict's trend record
 bun run apps/worker/src/cli.ts watchlist --verdict forced
@@ -254,8 +254,8 @@ up to 21h old, so an offline demo needs `LAUNCHES_LOOKBACK_HOURS=48 ... run
 - The fast check and the full research share one definition of the verdict
   (`ANCHOR_RULES`) but not one model; the triage model decides what gets
   researched.
-- At 30-minute cadence the launch cron uses ~1,500–3,000 GitHub Actions
-  minutes a month, which is over the free quota on a private repository.
+- The lane has no cron of its own any more: it runs first in every hourly
+  full run, and `LAUNCHES_LOOKBACK_HOURS` (6) covers the gap between runs.
 
 ## What still needs a live run
 

@@ -1,11 +1,14 @@
 import { NextResponse } from 'next/server';
+import { resetLiveSettings } from '@/lib/liveSettings';
 import {
   SETTINGS,
   type SettingName,
+  deleteActionsVariable,
+  describeSetting,
   getActionsVariable,
   guardAdmin,
   isSettingName,
-  isSettingValue,
+  normalizeSettingValue,
   setActionsVariable,
 } from '@/lib/admin';
 
@@ -14,7 +17,7 @@ export const runtime = 'nodejs';
 
 const NO_STORE = { 'cache-control': 'no-store' };
 
-/** Reads CADENCE_MODE and RESEARCH_MODE. `value` is null when unset; `effective` is what a run would use. */
+/** Reads every setting in SETTINGS. `value` is null when unset; `effective` is what a run would use. */
 export async function GET(request: Request) {
   const denied = guardAdmin(request);
   if (denied) return denied;
@@ -31,7 +34,7 @@ export async function GET(request: Request) {
     }
     settings[name] = {
       value: r.value,
-      effective: r.value !== null && isSettingValue(name, r.value) ? r.value : SETTINGS[name].fallback,
+      effective: (r.value !== null ? normalizeSettingValue(name, r.value) : undefined) ?? SETTINGS[name].fallback,
     };
   }
   return NextResponse.json({ settings }, { headers: NO_STORE });
@@ -51,18 +54,24 @@ export async function POST(request: Request) {
   if (!isSettingName(body.name)) {
     return NextResponse.json({ error: `name must be one of ${Object.keys(SETTINGS).join(', ')}.` }, { status: 400 });
   }
-  if (!isSettingValue(body.name, body.value)) {
+  const value = normalizeSettingValue(body.name, body.value);
+  if (value === undefined) {
     return NextResponse.json(
-      { error: `value for ${body.name} must be one of ${SETTINGS[body.name].values.join(', ')}.` },
+      { error: `value for ${body.name} must be ${describeSetting(body.name)}.` },
       { status: 400 },
     );
   }
-  const r = await setActionsVariable(body.name, body.value as string);
+  // An empty chain list means "every chain", which is the variable being unset.
+  const r =
+    body.name === 'PROVENANCE_CHAINS' && value === ''
+      ? await deleteActionsVariable(body.name)
+      : await setActionsVariable(body.name, value);
   if (!r.ok) {
     return NextResponse.json(
       { error: `GitHub rejected the update: ${r.message}`, status: r.status },
       { status: 502, headers: NO_STORE },
     );
   }
-  return NextResponse.json({ ok: true, name: body.name, value: body.value }, { headers: NO_STORE });
+  resetLiveSettings();
+  return NextResponse.json({ ok: true, name: body.name, value }, { headers: NO_STORE });
 }
