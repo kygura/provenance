@@ -99,5 +99,161 @@
     "chain": "base",
     "address": "0x4ed4E862860beD51a9570b96d89aF5E1B0Efefed",
     "symbol": "DEGEN"
+  },
+  {
+    "chain": "ethereum",
+    "address": "0x72e4f9f808c49a2a61de9c5896298920dc4eeea9",
+    "symbol": "BITCOIN",
+    "note": "2024 breakout, HPOS10I (token deployed 2023)"
+  },
+  {
+    "chain": "ethereum",
+    "address": "0x68bbed6a47194eff1cf514b50ea91895597fc91e",
+    "symbol": "ANDY",
+    "note": "2024 Boy's Club meme"
+  },
+  {
+    "chain": "ethereum",
+    "address": "0x3ffeea07a27fab7ad1df5297fa75e77a43cb5790",
+    "symbol": "PEIPEI",
+    "note": "2024 Pepe-family Boy's Club meme"
+  },
+  {
+    "chain": "ethereum",
+    "address": "0x26e550ac11b26f78a04489d5f20f24e3559f7dd9",
+    "symbol": "KEKIUS",
+    "note": "2024 Elon Kekius Maximus meme (peak Jan 2025)"
+  },
+  {
+    "chain": "ethereum",
+    "address": "0x67466be17df832165f8c80a5a120ccc652bd7e69",
+    "symbol": "WOLF",
+    "note": "2024 Landwolf, Boy's Club meme"
+  },
+  {
+    "chain": "ethereum",
+    "address": "0x594daad7d77592a2b97b725a7ad59d7e188b5bfa",
+    "symbol": "APU",
+    "note": "2024 Apu Apustaja 4chan meme (peak uncertain)"
+  },
+  {
+    "chain": "base",
+    "address": "0xb1a03eda10342529bbf8eb700a06c60441fef25d",
+    "symbol": "MIGGLES",
+    "note": "2024 Mr. Miggles cat meme"
+  },
+  {
+    "chain": "base",
+    "address": "0x9a26f5433671751c3276a065f57e5a02d2817973",
+    "symbol": "KEYCAT",
+    "note": "2024 Keyboard Cat meme"
+  },
+  {
+    "chain": "base",
+    "address": "0x768be13e1680b5ebe0024c42c896e3db59ec0149",
+    "symbol": "SKI",
+    "note": "2024 Ski Mask Dog"
+  },
+  {
+    "chain": "base",
+    "address": "0x6921b130d297cc43754afba22e5eac0fbf8db75b",
+    "symbol": "doginme",
+    "note": "2024 Base dog meme"
+  },
+  {
+    "chain": "base",
+    "address": "0xbc45647ea894030a4e9801ec03479739fa2485f0",
+    "symbol": "BENJI",
+    "note": "2024 Basenji dog meme, peak near $100M"
+  },
+  {
+    "chain": "base",
+    "address": "0x4f9fd6be4a90f2620860d680c0d4d5fb53d1a825",
+    "symbol": "AIXBT",
+    "note": "2024 AI-agent meta (Virtuals)"
+  },
+  {
+    "chain": "base",
+    "address": "0x55cd6469f597452b5a7536e2cd98fde4c1247ee4",
+    "symbol": "LUNA",
+    "note": "2024 Virtuals AI-agent meta"
+  },
+  {
+    "chain": "solana",
+    "address": "63LfDmNb3MQ8mw9MtZ2To9bEA2M71kZUUGq5tiJxcqj9",
+    "symbol": "GIGA",
+    "note": "2024 Gigachad meme"
+  },
+  {
+    "chain": "solana",
+    "address": "5z3EqYQo9HiCEs3R84RCDMu2n7anpDMxRhdK8PSWmrRC",
+    "symbol": "PONKE",
+    "note": "2024 breakout (pair Dec 2023) Solana meme"
+  },
+  {
+    "chain": "solana",
+    "address": "7BgBvyjrZX1YKz4oh9mjb8ZScatkkwb8DzFx7LoiVkM3",
+    "symbol": "SLERF",
+    "note": "2024 presale-burn meme"
+  },
+  {
+    "chain": "solana",
+    "address": "3B5wuUrMEi5yATD7on46hKfej3pfmd7t1RKgrsN3pump",
+    "symbol": "BILLY",
+    "note": "2024 Solana cat meme"
+  },
+  {
+    "chain": "solana",
+    "address": "HeLp6NuQkmYB4pYWo2zYs22mESHXPQYzXbB8n4V98jwC",
+    "symbol": "ai16z",
+    "note": "2024 AI-agent meta (ElizaOS)"
+  },
+  {
+    "chain": "solana",
+    "address": "9BB6NFEcjBCtnNLFko2FqVQBq8HHM13kCyYcdQbgpump",
+    "symbol": "Fartcoin",
+    "note": "2024 AI-agent meta, Truth Terminal lineage"
+  },
+  {
+    "chain": "solana",
+    "address": "8x5VqbHA8D7NkD52uNuS5nnt3PwA8pLD34ymskeSo2Wn",
+    "symbol": "ZEREBRO",
+    "note": "2024 AI-agent meta"
+  },
+  {
+    "chain": "solana",
+    "address": "GJAFwWjJ3vnTsrQVabjBVK2TYB1YtRCQXRDfDgUnpump",
+    "symbol": "ACT",
+    "note": "2024 AI-agent meta (Truth Terminal)"
+  },
+  {
+    "chain": "solana",
+    "address": "6p6xgHyF7AeE6TZkSmFsko444wqoP15icUSqi2jfGiPN",
+    "symbol": "TRUMP",
+    "note": "2025 official Trump token"
+  },
+  {
+    "chain": "solana",
+    "address": "Dz9mQ9NzkBcCsuGPFJ3r1bS4wgqKMHBPiVuniW8Mbonk",
+    "symbol": "USELESS",
+    "note": "2025 Useless Coin"
+  },
+  {
+    "chain": "solana",
+    "address": "5UUH9RTDiSpq6HKS6bp4NdU9PNJpXRXuiw6ShBTBhgH2",
+    "symbol": "TROLL",
+    "note": "2025 Troll face meme"
+  },
+  {
+    "chain": "solana",
+    "address": "KENJSUYLASHUMfHyy5o4Hp2FdNqZg1AsUPhfH2kYvEP",
+    "symbol": "GRIFFAIN",
+    "note": "2024 AI-agent meta"
+  },
+  {
+    "chain": "solana",
+    "address": "6AJcP7wuLwmRYLBNbi825wgguaPsWzPBEHcHndpRpump",
+    "symbol": "VINE",
+    "note": "2025 Vine revival meme"
   }
 ]
