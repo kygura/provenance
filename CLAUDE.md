@@ -39,7 +39,7 @@ that can search and reason across the evidence earns its cost.
 
 If you were fired as the **research routine** (a payload beginning
 "provenance research batch", or a scheduled research sweep), this file is not
-your runbook either: follow `docs/research-routine.md`. That routine commits
+your runbook either: follow `docs/ROUTINE.md`. That routine commits
 report files under `research/reports/` and nothing else.
 
 If you were opened for ordinary development work in this repo, this file is

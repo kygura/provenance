@@ -247,7 +247,7 @@ export function routinePayloadText(payload: RoutinePayload): { text: string; sen
   const dropped: string[] = [];
   for (;;) {
     const body = JSON.stringify({ ...payload, tokens });
-    const text = `${ROUTINE_PAYLOAD_HEADER} ${payload.batchId}\nFollow docs/research-routine.md.\n${body}`;
+    const text = `${ROUTINE_PAYLOAD_HEADER} ${payload.batchId}\nFollow docs/ROUTINE.md.\n${body}`;
     if (text.length <= ROUTINE_TEXT_LIMIT || tokens.length === 0) {
       return { text, sent: tokens.map((t) => t.tokenId), dropped };
     }
