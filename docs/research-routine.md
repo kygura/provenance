@@ -73,8 +73,7 @@ counts only `routine-then-api` falling back to the API.)
 1. On claude.ai/code, create a scheduled task on `kygura/provenance` whose
    saved prompt is the one line below (`Read docs/ROUTINE.md and follow it`). Everything else it needs is in this
    file, so changing the routine's behaviour is a commit, not an edit to the
-   task. Add two triggers: **API** and a **schedule** (e.g. once a day, for the
-   sweep).
+   task. Add two triggers: **API** and a **schedule** (every 4 h at :31 Canary time, `31 2-22/4 * * *`, half an hour after an hourly scan, for the sweep).
 2. Copy the API trigger's fire URL and token into the repo's Actions secrets
    `ROUTINE_TRIGGER_URL` and `ROUTINE_TRIGGER_TOKEN`. The token is shown once.
 3. The routine's environment needs web access for research. For the scheduled
