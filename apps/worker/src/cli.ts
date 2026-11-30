@@ -107,7 +107,7 @@ commands:
                            research one token now, per --research-mode (default: RESEARCH_MODE),
                            saved under a "manual" run; a routine report arrives through ingest
   wallets <sub>            wallet crossover, manual and evidence-only (docs/wallets.md):
-                           import <file> | backfill [--token id] [--limit N] | activity [--max N]
+                           import <file> | backfill [--token id] [--limit N] | activity [--max N] [--refresh]
                            | rank | show [--top N] [--wallet addr]; each takes --dry-run
   help, version
 
@@ -625,6 +625,7 @@ async function cmdWallets(app: AppConfig, parsed: ParsedArgs, logger: Logger, de
     ...numbers,
     ...(flagString(parsed.flags, 'token') ? { token: flagString(parsed.flags, 'token') } : {}),
     ...(flagString(parsed.flags, 'wallet') ? { wallet: flagString(parsed.flags, 'wallet') } : {}),
+    ...(flagBool(parsed.flags, 'refresh') ? { refresh: true } : {}),
   };
   const store = deps.createStore(app);
   try {

@@ -65,6 +65,7 @@ export const VALUE_FLAGS = [
 
 export const BOOLEAN_FLAGS = [
   'dry-run',
+  'refresh',
   'fixtures',
   'no-llm',
   'verbose',
