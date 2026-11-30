@@ -99,6 +99,17 @@ describe('wallets import', () => {
     expect(lines.at(-1)).toBe('imported 1 winner(s), 3 skipped');
   });
 
+  test('a "$"-prefixed DexScreener symbol still matches ($WIF is WIF)', async () => {
+    const { ctx, store } = make({ table: { [WIF.toLowerCase()]: [pairRow('solana', WIF, '$WIF', 'pool')] } });
+    const f = withFile([{ chain: 'solana', address: WIF, symbol: 'WIF' }]);
+    try {
+      expect(await walletsImport(ctx, f.file)).toBe(0);
+    } finally {
+      f.cleanup();
+    }
+    expect(store.winners.map((w) => w.symbol)).toEqual(['WIF']);
+  });
+
   test('--dry-run writes nothing; a missing or malformed file is a usage error', async () => {
     const { ctx, store } = make({ table, dryRun: true });
     const f = withFile([{ chain: 'base', address: BRETT, symbol: 'BRETT' }]);

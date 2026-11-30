@@ -1,0 +1,109 @@
+name: Wallets
+
+# The wallet crossover's manual steps (docs/wallets.md), run where the keys
+# already live. Order: import -> backfill -> activity -> rank; show prints the
+# result. Nothing here is scheduled: the pipeline only reads tracked_wallets,
+# which stays empty until `rank` writes it.
+#
+# `cli.ts wallets` migrates the database first, even on a dry run. A dry
+# import writes nothing, so a dry backfill has no winners to read until a real
+# import has run.
+on:
+  workflow_dispatch:
+    inputs:
+      command:
+        description: 'wallets subcommand'
+        type: choice
+        default: import
+        options:
+          - import
+          - backfill
+          - activity
+          - rank
+          - show
+      dry_run:
+        description: 'Compute and print, write nothing'
+        type: boolean
+        default: true
+      token:
+        description: 'backfill: one winner only (chain:address)'
+        type: string
+        default: ''
+      limit:
+        description: 'backfill: early buyers per winner (default 200)'
+        type: string
+        default: ''
+      max:
+        description: 'activity: wallets to measure (default 300)'
+        type: string
+        default: ''
+      top:
+        description: 'show: rows to print (default 50)'
+        type: string
+        default: ''
+
+# Same group as the pipeline runs: one writer against the database at a time.
+concurrency:
+  group: provenance-run
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  wallets:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+
+      - name: Cache Bun install
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      # Inputs reach the shell as env vars and are quoted into an array, never
+      # interpolated into the script (see run-lane.yml).
+      - name: Run wallets command
+        run: |
+          set -o pipefail
+          args=(wallets "$INPUT_COMMAND")
+          [ "$INPUT_COMMAND" = "import" ] && args+=(data/winners-2024.json)
+          [ "$INPUT_DRY_RUN" = "true" ] && args+=(--dry-run)
+          [ -n "$INPUT_TOKEN" ] && args+=(--token "$INPUT_TOKEN")
+          [ -n "$INPUT_LIMIT" ] && args+=(--limit "$INPUT_LIMIT")
+          [ -n "$INPUT_MAX" ] && args+=(--max "$INPUT_MAX")
+          [ -n "$INPUT_TOP" ] && args+=(--top "$INPUT_TOP")
+          bun run apps/worker/src/cli.ts "${args[@]}" 2>&1 | tee wallets.log
+        env:
+          INPUT_COMMAND: ${{ inputs.command }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_TOKEN: ${{ inputs.token }}
+          INPUT_LIMIT: ${{ inputs.limit }}
+          INPUT_MAX: ${{ inputs.max }}
+          INPUT_TOP: ${{ inputs.top }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_AUTH_TOKEN: ${{ secrets.DATABASE_AUTH_TOKEN }}
+          ETHERSCAN_API_KEY: ${{ secrets.ETHERSCAN_API_KEY }}
+          HELIUS_API_KEY: ${{ secrets.HELIUS_API_KEY }}
+          RPC_ETHEREUM: ${{ secrets.RPC_ETHEREUM || vars.RPC_ETHEREUM }}
+          RPC_SOLANA: ${{ secrets.RPC_SOLANA || vars.RPC_SOLANA }}
+          RPC_BASE: ${{ secrets.RPC_BASE || vars.RPC_BASE }}
+          RPC_PUBLIC_FALLBACK: ${{ vars.RPC_PUBLIC_FALLBACK }}
+
+      - name: Upload log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wallets-${{ inputs.command }}-${{ github.run_id }}
+          path: wallets.log
+          retention-days: 14
