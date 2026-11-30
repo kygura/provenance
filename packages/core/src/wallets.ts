@@ -125,12 +125,24 @@ export const UNTIMED_EARLINESS = 0.5;
 const DAY_MS = 86_400_000;
 
 /**
- * The one key for a wallet: EVM addresses are case-insensitive (EIP-55 is only
- * a checksum), Solana addresses are base58 and case-sensitive. Used by the
- * ranker, the matcher and the store alike so a lookup never misses on case.
+ * The one key for a wallet, used by the ranker, the matcher and the store
+ * alike. One EVM address is one owner on every EVM chain, so EVM wallets share
+ * an `evm:` key: a wallet early on a winner on Ethereum and another on Base is
+ * one crossover, and a tracked wallet matches whatever chain a token is on.
+ * EVM addresses are case-insensitive (EIP-55 is only a checksum); Solana
+ * addresses are base58 and case-sensitive.
  */
 export function walletKey(chain: Chain, wallet: string): string {
-  return `${chain}:${isEvm(chain) ? wallet.toLowerCase() : wallet}`;
+  return isEvm(chain) ? `evm:${wallet.toLowerCase()}` : `${chain}:${wallet}`;
+}
+
+/**
+ * The chain a cross-chain EVM group is read on: Ethereum when it has a
+ * position there (its activity is measurable through Etherscan), else the
+ * chain it was first seen on.
+ */
+export function preferredChain(current: Chain, next: Chain): Chain {
+  return current === 'ethereum' || next !== 'ethereum' ? current : next;
 }
 
 /** Weight of one winner: fresh winners count up to `1 + RECENCY_BOOST`, old ones 1. */
@@ -193,6 +205,7 @@ export function rankWallets(input: RankInput): TrackedWallet[] {
     if (!winners.has(position.tokenId)) continue;
     const key = walletKey(position.chain, position.wallet);
     const group = groups.get(key) ?? { wallet: position.wallet, chain: position.chain, best: new Map() };
+    group.chain = preferredChain(group.chain, position.chain);
     group.best.set(position.tokenId, Math.max(group.best.get(position.tokenId) ?? 0, earliness(position)));
     groups.set(key, group);
   }

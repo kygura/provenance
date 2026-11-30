@@ -73,7 +73,7 @@ describe('loadTrackedIndex', () => {
     const store = new FakeStore();
     store.trackedWallets = [W('0xAbC'), W('0xdef', { status: 'unverified', score: 0 })];
     const idx = await loadTrackedIndex(store, silentLogger);
-    expect([...idx.keys()]).toEqual(['ethereum:0xabc']);
+    expect([...idx.keys()]).toEqual(['evm:0xabc']);
   });
 
   test('a failing read is an empty index, not an error', async () => {

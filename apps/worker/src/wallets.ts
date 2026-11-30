@@ -29,6 +29,7 @@ import {
   silentLogger,
   tokenId,
   walletKey,
+  preferredChain,
 } from '@provenance/core';
 import {
   ETHERSCAN_CHAIN_IDS,
@@ -376,6 +377,7 @@ function candidateWallets(positions: readonly WalletPosition[], winnerIds: Reado
     if (!winnerIds.has(p.tokenId)) continue;
     const key = walletKey(p.chain, p.wallet);
     const entry = byKey.get(key) ?? { wallet: p.wallet, chain: p.chain, tokens: new Set<string>() };
+    entry.chain = preferredChain(entry.chain, p.chain);
     entry.tokens.add(p.tokenId);
     byKey.set(key, entry);
   }
