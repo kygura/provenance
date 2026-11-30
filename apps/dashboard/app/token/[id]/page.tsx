@@ -15,6 +15,7 @@ import {
   TierChip,
   VerdictChip,
 } from '@/components/ui';
+import { ResearchButton, UnlockBox } from '@/components/Admin';
 import { ConcentrationBar, Meter, ScoreBreakdown, Sparkline } from '@/components/viz';
 import { getDossier, scoreHistory } from '@/lib/data';
 import {
@@ -70,7 +71,11 @@ export default async function TokenPage({ params }: { params: Promise<{ id: stri
               <span>best rank #{snapshot.bestRank}</span>
             </div>
           </div>
-          <TierChip tier={score?.tier} />
+          <div className="flex flex-col items-end gap-2">
+            <TierChip tier={score?.tier} />
+            <ResearchButton tokenId={snapshot.tokenId} />
+            <UnlockBox />
+          </div>
         </header>
 
         {alerts.length > 0 && (

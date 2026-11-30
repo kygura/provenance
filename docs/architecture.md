@@ -99,7 +99,10 @@ Twice-daily runs over ~15 tokens would re-research the same tokens repeatedly, s
   calling the model,
 - `LLM_MAX_COST_USD_PER_DAY`, when set, shrinks each run's ceiling to what the
   trailing 24 hours of runs leave, so a faster cadence
-  ([cadence.md](cadence.md)) cannot multiply the spend.
+  ([cadence.md](cadence.md)) cannot multiply the spend,
+- near-misses of the market filters get one batched triage call per run, a
+  rejected one is not asked about again for `TRIAGE_COOLDOWN_HOURS`, and the
+  call's cost counts against the same ceilings ([fuzzy-filter.md](fuzzy-filter.md)).
 
 ## Extending it
 

@@ -166,3 +166,87 @@ describe('filterSnapshots: unknown liquidity', () => {
     ]);
   });
 });
+
+describe('filterSnapshots: fuzzy band', () => {
+  const base = { ...loadConfig({}).pipeline, minLiquidityUsd: 100_000, minVolume24hUsd: 200_000, minPoolAgeHours: 2, maxMarketCapUsd: 10_000_000 };
+  const pipeline = { ...base, fuzzyTolerance: 0.4 };
+  const at = (address: string, metrics: TrendingEntry['metrics']) =>
+    mergeToSnapshots([entry('dexscreener', address, { metrics: { liquidityUsd: 500_000, volume24hUsd: 900_000, ...metrics } })])[0]!;
+  const ids = (list: { snapshot: { tokenAddress: string } }[]) => list.map((n) => n.snapshot.tokenAddress);
+
+  test('liquidity just inside the band is a near-miss, just outside is dropped', () => {
+    const result = filterSnapshots([at(A, { liquidityUsd: 60_000 }), at(B, { liquidityUsd: 59_999 })], pipeline);
+    expect(ids(result.nearMiss)).toEqual([A]);
+    expect(result.nearMiss[0]!.reasons[0]).toStartWith('minLiquidityUsd:');
+    expect(result.dropped.map((d) => d.tokenId.split(':')[1])).toEqual([B]);
+    expect(result.kept).toEqual([]);
+  });
+
+  test('24h volume has the same band', () => {
+    const result = filterSnapshots([at(A, { volume24hUsd: 120_000 }), at(B, { volume24hUsd: 119_999 })], pipeline);
+    expect(ids(result.nearMiss)).toEqual([A]);
+    expect(result.dropped).toHaveLength(1);
+  });
+
+  test('a token at or above the threshold is kept, not a near-miss', () => {
+    const result = filterSnapshots([at(A, { liquidityUsd: 100_000 })], pipeline);
+    expect(result.kept).toHaveLength(1);
+    expect(result.nearMiss).toEqual([]);
+  });
+
+  test('the market-cap hard drop widens to 2x the ceiling times (1 + tolerance)', () => {
+    const hard = 2 * 10_000_000;
+    const result = filterSnapshots(
+      [at(A, { marketCapUsd: hard * 1.4 }), at(B, { marketCapUsd: hard * 1.4 + 1 }), at(C, { marketCapUsd: hard * 1.1, fdvUsd: hard * 1.3 })],
+      pipeline,
+    );
+    expect(ids(result.nearMiss)).toEqual([A, C]);
+    expect(result.dropped).toHaveLength(1);
+    expect(result.nearMiss[0]!.reasons[0]).toStartWith('maxMarketCapUsd:');
+  });
+
+  test('unknown liquidity never fuzzes', () => {
+    const snap = mergeToSnapshots([entry('dexscreener', A, { metrics: {} })])[0]!;
+    const result = filterSnapshots([snap], pipeline);
+    expect(result.nearMiss).toEqual([]);
+    expect(result.dropped[0]!.reason).toStartWith('minLiquidityUsd: liquidity unknown');
+  });
+
+  test('pool age never fuzzes, even when everything else is inside the band', () => {
+    const result = filterSnapshots([at(A, { liquidityUsd: 80_000, ageHours: 1.9 })], pipeline);
+    expect(result.nearMiss).toEqual([]);
+    expect(result.dropped[0]!.reason).toStartWith('minPoolAgeHours:');
+  });
+
+  test('a chain outside the configured list never fuzzes', () => {
+    const result = filterSnapshots([at(A, { liquidityUsd: 80_000 })], { ...pipeline, chains: ['solana'] });
+    expect(result.nearMiss).toEqual([]);
+    expect(result.dropped[0]!.reason).toStartWith('chain:');
+  });
+
+  test('one miss inside the band and another outside it is a drop, reported for the outside one', () => {
+    const result = filterSnapshots([at(A, { liquidityUsd: 80_000, volume24hUsd: 10_000 })], pipeline);
+    expect(result.nearMiss).toEqual([]);
+    expect(result.dropped[0]!.reason).toStartWith('minVolume24hUsd:');
+  });
+
+  test('two misses both inside the band list both reasons', () => {
+    const result = filterSnapshots([at(A, { liquidityUsd: 80_000, volume24hUsd: 150_000 })], pipeline);
+    expect(result.nearMiss[0]!.reasons.map((r) => r.split(':')[0])).toEqual(['minLiquidityUsd', 'minVolume24hUsd']);
+  });
+
+  test('a tolerance of 0 disables the band: same kept and dropped as before, no near-misses', () => {
+    const off = { ...base, fuzzyTolerance: 0 };
+    const result = filterSnapshots([at(A, { liquidityUsd: 99_999 }), at(B, { volume24hUsd: 199_999 }), at(C, { marketCapUsd: 20_000_001 })], off);
+    expect(result.nearMiss).toEqual([]);
+    expect(result.kept).toEqual([]);
+    expect(result.dropped.map((d) => d.reason.split(':')[0])).toEqual(['minLiquidityUsd', 'minVolume24hUsd', 'maxMarketCapUsd']);
+  });
+
+  test('FUZZY_TOLERANCE reads from the environment, defaulting to 0.4', () => {
+    expect(loadConfig({}).pipeline.fuzzyTolerance).toBe(0.4);
+    expect(loadConfig({ FUZZY_TOLERANCE: '0' }).pipeline.fuzzyTolerance).toBe(0);
+    expect(loadConfig({ FUZZY_TOLERANCE: '-1' }).pipeline.fuzzyTolerance).toBe(0);
+    expect(loadConfig({}).pipeline).toMatchObject({ triageMaxTokens: 20, triageCooldownHours: 2 });
+  });
+});

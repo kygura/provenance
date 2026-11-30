@@ -592,7 +592,8 @@ export function loadConfig(raw: Record<string, string | undefined> = process.env
       minVolume24hUsd: num(env.MIN_VOLUME_24H_USD, 100_000),
       minPoolAgeHours: num(env.MIN_POOL_AGE_HOURS, 2),
       maxMarketCapUsd: num(env.MAX_MARKET_CAP_USD, 30_000_000),
-      fuzzyTolerance: Math.max(0, num(env.FUZZY_TOLERANCE, 0.4)),
+      // Capped below 1: at 1 the liquidity and volume floors would vanish entirely.
+      fuzzyTolerance: Math.min(0.9, Math.max(0, num(env.FUZZY_TOLERANCE, 0.4))),
       triageMaxTokens: Math.max(0, Math.trunc(num(env.TRIAGE_MAX_TOKENS, 20))),
       triageCooldownHours: Math.max(0, num(env.TRIAGE_COOLDOWN_HOURS, 2)),
       reanalyseAfterHours: num(env.REANALYSE_AFTER_HOURS, 72),

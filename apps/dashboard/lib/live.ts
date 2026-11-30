@@ -1,3 +1,4 @@
+import { tmpdir } from 'node:os';
 import {
   CHAIN_PRIORITY,
   deferAboveSoftCap,
@@ -133,7 +134,8 @@ function toRow(
 }
 
 async function build(): Promise<LivePayload> {
-  const app = loadConfig();
+  // Vercel's filesystem is read-only outside /tmp; core creates the RPC cache dir at load.
+  const app = loadConfig({ ...process.env, RPC_CACHE_DIR: process.env.RPC_CACHE_DIR ?? tmpdir() + '/provenance-rpc-cache' });
   const log = silentLogger;
   const discovery = await discoverTrending(app, log);
   const merged = mergeToSnapshots(discovery.entries);
