@@ -480,11 +480,12 @@ describe('wallets rank and show', () => {
     await walletsRank(ctx);
     lines.length = 0;
     await walletsShow(ctx, { top: 1 });
-    expect(lines).toHaveLength(2); // header + one row
+    expect(lines).toHaveLength(3); // header, one row, and the winners it hit
     expect(lines[1]).toContain('0xpicker');
+    expect(lines[2]).toMatch(/hit: PEPE \(ethereum( \+\d+(m|\.\dh))?\), SPX \(ethereum( \+\d+(m|\.\dh))?\)/);
     lines.length = 0;
     expect(await walletsShow(ctx, { wallet: '0xPICKER' })).toBe(0);
-    expect(lines.join('\n')).toContain('hit: PEPE, SPX');
+    expect(lines.join('\n')).toMatch(/hit: PEPE \(ethereum[^)]*\), SPX \(ethereum[^)]*\)/);
     expect(await walletsShow(ctx, { wallet: '0xnobody' })).toBe(1);
     expect(store.calls).toContain('replaceTrackedWallets');
   });

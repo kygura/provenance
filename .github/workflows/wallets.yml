@@ -45,6 +45,10 @@ on:
         description: 'show: rows to print (default 50)'
         type: string
         default: ''
+      wallet:
+        description: 'show: one wallet address'
+        type: string
+        default: ''
 
 # Same group as the pipeline runs: one writer against the database at a time.
 concurrency:
@@ -87,6 +91,7 @@ jobs:
           [ -n "$INPUT_LIMIT" ] && args+=(--limit "$INPUT_LIMIT")
           [ -n "$INPUT_MAX" ] && args+=(--max "$INPUT_MAX")
           [ -n "$INPUT_TOP" ] && args+=(--top "$INPUT_TOP")
+          [ -n "$INPUT_WALLET" ] && args+=(--wallet "$INPUT_WALLET")
           [ "$INPUT_REFRESH" = "true" ] && args+=(--refresh)
           bun run apps/worker/src/cli.ts "${args[@]}" 2>&1 | tee wallets.log
         env:
@@ -96,6 +101,7 @@ jobs:
           INPUT_LIMIT: ${{ inputs.limit }}
           INPUT_MAX: ${{ inputs.max }}
           INPUT_TOP: ${{ inputs.top }}
+          INPUT_WALLET: ${{ inputs.wallet }}
           INPUT_REFRESH: ${{ inputs.refresh }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           DATABASE_AUTH_TOKEN: ${{ secrets.DATABASE_AUTH_TOKEN }}
