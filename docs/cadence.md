@@ -39,10 +39,11 @@ All three come from `runs.stats_json` over the trailing seven days
 ## Triggers
 
 GitHub's `schedule` trigger is best-effort. In the week to 29 Oct 2026 the
-30-minute launch lane ran about 41 times instead of 336, and full runs landed
+then 30-minute launch cron ran about 41 times instead of 336, and full runs landed
 hours off their slots, kept going only by the overdue rule below.
 `ops/cron-trigger` is a Cloudflare Worker that sends a `repository_dispatch`
-on time: `launches` every 30 minutes at :15 and :45, `full-run` every hour. A
+on time: `full-run` every hour. (Launches used to have their own 30-minute
+tick; they are now judged inside every full run.) A
 `full-run` tick asks the gate exactly like the schedule does. The GitHub crons
 stay as the fallback. After changing the Worker's crons it has to be redeployed
 (`npx wrangler@4 deploy` in `ops/cron-trigger`); see its README.
@@ -83,9 +84,9 @@ deltas therefore still compare across about half a day, not one hour.
 Each skipped tick still checks out, installs (cached) and runs the gate, and
 GitHub bills every job at least a minute. The full-run tick is hourly so the
 adaptive levels can all be reached, which on a private repository is about 720
-minutes a month whatever the level (previously 4-hourly ticks, about 180), plus
-about 1,440 for the 30-minute launch lane: together over the free 2,000 once
-the gate runs, ingest and one-off research runs are added. Two ways to take the
+minutes a month whatever the level (previously 4-hourly ticks, about 180),
+plus ingest and one-off research runs. The separate 30-minute launch lane
+(about 1,440 a month) is gone: launches are judged inside each full run. Two ways to take the
 cost down: pin `CADENCE_MODE=base` and revert the Worker and `provenance.yml` to
 the 4-hour cron (`0 2,6,10,14,18,22 * * *`), or keep the repository public,
 where Actions minutes aren't billed. Running the GitHub cron alongside the Worker

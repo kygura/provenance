@@ -1,17 +1,12 @@
-// Fires the two pipeline lanes on time. GitHub's own `schedule` trigger is
-// best-effort and delivered about one launch-lane run in eight (Oct 2026);
-// a `repository_dispatch` starts a run within seconds. Each lane still
-// guards itself: the full run asks the cadence gate, and both share the
-// `provenance-run` concurrency group, so an extra tick queues instead of
-// overlapping. See README.md for setup.
+// Fires the hourly full run on time. GitHub's own `schedule` trigger is
+// best-effort (in Oct 2026 it delivered about one 30-minute tick in eight); a
+// `repository_dispatch` starts a run within seconds. The full run still asks
+// the cadence gate, and an extra tick queues on the `provenance-run`
+// concurrency group instead of overlapping. Launches are judged inside every
+// full run. See README.md for setup.
 
 const EVENTS = {
   // Keep in sync with `triggers.crons` in wrangler.toml.
-  // Every 30 minutes at :15 and :45, off the full run's :00 slots so the two
-  // don't queue on the shared concurrency group. About 48 Actions minutes a
-  // day on a private repo (a run bills a minute); LAUNCHES_LOOKBACK_HOURS
-  // (default 6) still covers every block between ticks.
-  '15,45 * * * *': 'launches',
   // Every hour; the cadence gate decides whether the hour is due (every 4 h at
   // base, every 2 h elevated, hourly at peak: docs/cadence.md). A skipped tick
   // is a gate-only run, billed a minute on a private repo.

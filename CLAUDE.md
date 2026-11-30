@@ -52,8 +52,7 @@ Turso DB:
 
 | Workflow | Cron (UTC) | What it writes |
 |---|---|---|
-| `provenance.yml` | `0 * * * *`, gated (`docs/cadence.md`): every 4 h (02, 06, 10, 14, 18, 22) at quiet volume, every 2 h or hourly when the meme market heats up | Full run: trending discovery → chain analysis → research → score → alerts. Rows in `runs`, `snapshots`, `chain_analysis`, `provenance`, `scores`, `alerts`. |
-| `launches.yml` | `15,45 * * * *` | Launch lane (`--lane launches`): new pools → market gate → chain gate → anchor check. Rows in `runs`, `watchlist`, `alerts`, sometimes `provenance`. No trending snapshots. |
+| `provenance.yml` | `0 * * * *`, gated (`docs/cadence.md`): every 4 h (02, 06, 10, 14, 18, 22) at quiet volume, every 2 h or hourly when the meme market heats up | Full run: launch lane first (new pools → market gate → chain gate → anchor check; `watchlist` rows), then trending discovery → chain analysis → research → score → alerts. Rows in `runs`, `snapshots`, `chain_analysis`, `provenance`, `scores`, `alerts`. |
 | `brief.yml` | `40 6,18 * * *` | The scheduled brief (`cli.ts brief`). Writes only `setups`. |
 | `ingest.yml` | on push to `main` touching `research/reports/**` | `cli.ts ingest`: research-routine report files into the DB, within minutes of the commit. Rows in `runs` (`lane: ingest`), `snapshots` (a copy of the token's latest, stamped at ingest time), `chain_analysis`, `provenance`, `scores`, `alerts`. Not a full run. |
 | `research.yml` | manual (`token_id`, optional `research_mode`) | `cli.ts research`: one token, researched now. Rows in `runs` (`lane: manual`), `snapshots`, `chain_analysis`, `provenance`, `scores`, `alerts`. Not a full run. |

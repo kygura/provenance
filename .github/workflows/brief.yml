@@ -18,7 +18,7 @@ on:
         default: false
 
 # Its own group: the brief only reads pipeline tables, so it must not queue
-# behind the 30-minute launch lane in provenance-run.
+# behind the hourly full run in provenance-run.
 concurrency:
   group: provenance-brief
   cancel-in-progress: false

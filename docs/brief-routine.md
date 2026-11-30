@@ -41,7 +41,7 @@ and adds a small, gated **setups ledger** for tokens.
    24 h → brief only on watchlist and alerts, and say so in the first line.
    The same applies when a full run is still in flight: a `running` row newer
    than `CUR` that has written snapshots, or has run longer than a
-   launch-lane job can (20 min). The header then reads "today's full run
+   launch-lane-only job could (20 min). The header then reads "today's full run
    hasn't landed (latest: <started_at>, running)", the model is not called
    on the stale `CUR`, and the ledger reads DexScreener. A row still
    `running` past the full-run job timeout (45 min) is a killed job and does

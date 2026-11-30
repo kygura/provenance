@@ -30,12 +30,11 @@ Local development instead: leave `DATABASE_URL` at its default
 ## 2. Scheduled runner — GitHub Actions
 
 `.github/workflows/provenance.yml` (full run, hourly cron behind a cadence
-gate: every 4 hours at quiet volume, up to hourly, see [cadence.md](cadence.md))
-and `launches.yml` (launch lane, every 30 minutes) both run on a cron and on
-manual dispatch. `ingest.yml` (routine reports into the database on a push) and
+gate, hourly by default, see [cadence.md](cadence.md)) runs on a cron and on
+manual dispatch; every full run judges new launches first (the launch lane). `ingest.yml` (routine reports into the database on a push) and
 `research.yml` (one token, on dispatch) are described in
-[research-routine.md](research-routine.md). The two lanes
-share one job, `run-lane.yml`, which is the only place secrets and variables are
+[research-routine.md](research-routine.md). It runs one job,
+`run-lane.yml`, which is the only place secrets and variables are
 forwarded to the worker; a new provider's key is one line there. Add the
 secrets under **Settings → Secrets and variables → Actions**:
 
