@@ -370,6 +370,21 @@ export const MIGRATIONS: Migration[] = [
       `CREATE INDEX IF NOT EXISTS idx_tracked_wallets_status_score ON tracked_wallets (status, score DESC)`,
     ],
   },
+  {
+    version: 8,
+    name: 'wallet-first-buys',
+    statements: [
+      // Each measured wallet's first-buy block per token, from the same
+      // activity read: the co-trading fingerprint `wallets rank` compares.
+      // A table of its own rather than a column, so the DDL stays
+      // IF NOT EXISTS and a second process applying it is a no-op.
+      `CREATE TABLE IF NOT EXISTS wallet_first_buys (
+  wallet_key TEXT PRIMARY KEY,
+  data_json TEXT NOT NULL,
+  measured_at TEXT NOT NULL
+)`,
+    ],
+  },
 ];
 
 const BOOKKEEPING = `CREATE TABLE IF NOT EXISTS schema_migrations (

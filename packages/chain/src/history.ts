@@ -233,6 +233,7 @@ interface TokenTx {
   to?: unknown;
   contractAddress?: unknown;
   timeStamp?: unknown;
+  blockNumber?: unknown;
 }
 
 const lower = (value: unknown): string | undefined => (typeof value === 'string' ? value.toLowerCase() : undefined);
@@ -627,6 +628,9 @@ export async function fetchEvmWalletActivity(input: EvmActivityInput): Promise<W
 
   const maxPages = input.maxPages ?? 5;
   const tokens = new Set<string>();
+  // The co-trading fingerprint: first block each token came in. Rows are read
+  // ascending, so the first sighting is the first buy.
+  const firstBuys: Record<string, number> = {};
   let truncated = false;
   for (let page = 1; page <= maxPages; page++) {
     const rows = await etherscan(ctx, {
@@ -647,7 +651,11 @@ export async function fetchEvmWalletActivity(input: EvmActivityInput): Promise<W
     }
     for (const row of rows as TokenTx[]) {
       const contract = lower(row.contractAddress);
-      if (contract && lower(row.to) === wallet) tokens.add(contract);
+      if (contract && lower(row.to) === wallet) {
+        tokens.add(contract);
+        const blockNumber = Number(row.blockNumber);
+        if (Number.isFinite(blockNumber) && !(contract in firstBuys && firstBuys[contract]! <= blockNumber)) firstBuys[contract] = blockNumber;
+      }
     }
     // Past the spray ceiling the wallet is excluded whatever else it holds: stop spending requests.
     if (tokens.size > MAX_TOKENS_TRADED) {
@@ -664,6 +672,8 @@ export async function fetchEvmWalletActivity(input: EvmActivityInput): Promise<W
     windowDays,
     measuredAt: new Date().toISOString(),
     truncated,
+    // Past the spray ceiling the wallet is excluded anyway: no fingerprint to keep.
+    ...(tokens.size <= MAX_TOKENS_TRADED ? { firstBuys } : {}),
   };
 }
 

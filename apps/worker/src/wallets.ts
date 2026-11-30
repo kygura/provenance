@@ -444,7 +444,10 @@ export async function walletsActivity(ctx: WalletsContext, flags: WalletsFlags):
   const fresh = new Map<string, WalletActivity>();
   // --refresh re-measures everything, e.g. after the window rule changed.
   for (const a of flags.refresh ? [] : existing) {
-    if (now.getTime() - Date.parse(a.measuredAt) < ACTIVITY_MAX_AGE_DAYS * 86_400_000) fresh.set(walletKey(a.chain, a.wallet), a);
+    // An EVM row read before fingerprints existed is re-read once, so `rank`
+    // can check it for co-trading. Spray and contract rows never get one.
+    const needsFingerprint = isEvm(a.chain) && !a.firstBuys && a.tokensTraded <= MAX_TOKENS_TRADED;
+    if (!needsFingerprint && now.getTime() - Date.parse(a.measuredAt) < ACTIVITY_MAX_AGE_DAYS * 86_400_000) fresh.set(walletKey(a.chain, a.wallet), a);
   }
   const wanted = candidateWallets(positions, new Map(winners.map((w) => [w.tokenId, w] as const))).filter((c) => !fresh.has(walletKey(c.chain, c.wallet)));
   // Known infrastructure (exchange, router, pool, burn) is excluded by rank anyway: no request for it.
@@ -578,6 +581,9 @@ export async function walletsRank(ctx: WalletsContext): Promise<number> {
     `${ctx.dryRun ? 'dry run: would rank' : 'ranked'} ${ranked.length} wallet(s) with ${MIN_WINNERS_HIT}+ winners: ` +
       `${count('tracked')} tracked, ${count('unverified')} unverified (run \`wallets activity\`), ${count('excluded')} excluded`,
   );
+  for (const lead of ranked.filter((w) => w.coTraders?.length)) {
+    print(`co-trading: ${shortAddress(lead.wallet, 6, 4)} kept; ${lead.coTraders!.map((w) => shortAddress(w, 6, 4)).join(', ')} merged in (same tokens, same blocks)`);
+  }
   for (const line of trackedTable(ranked.slice(0, RANK_PRINT_TOP))) print(line);
   return 0;
 }
@@ -614,6 +620,8 @@ export async function walletsShow(ctx: WalletsContext, flags: WalletsFlags): Pro
       return `${winner?.symbol ?? tokenId} (${winner?.chain ?? tokenId.split(':')[0]}${when})`;
     });
     print(`  ${shortAddress(w.wallet, 6, 4)} hit: ${hits.join(', ')}`);
+    if (w.coTraders?.length) print(`    one operator with: ${w.coTraders.map((c) => shortAddress(c, 6, 4)).join(', ')}`);
+    if (w.coTradesWith) print(`    merged into ${shortAddress(w.coTradesWith, 6, 4)} (co-trading)`);
   }
   return 0;
 }

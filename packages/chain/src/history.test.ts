@@ -193,16 +193,18 @@ describe('fetchEvmWalletActivity', () => {
       return {
         status: '1',
         result: [
-          { to: WALLET.toLowerCase(), contractAddress: other(1), from: other(9) },
-          { to: WALLET.toLowerCase(), contractAddress: other(1), from: other(9) }, // same token again
-          { to: WALLET.toLowerCase(), contractAddress: other(2), from: other(9) },
-          { to: other(8), contractAddress: other(3), from: WALLET.toLowerCase() }, // a send: not counted
+          { to: WALLET.toLowerCase(), contractAddress: other(1), from: other(9), blockNumber: '1100' },
+          { to: WALLET.toLowerCase(), contractAddress: other(1), from: other(9), blockNumber: '1500' }, // same token again
+          { to: WALLET.toLowerCase(), contractAddress: other(2), from: other(9), blockNumber: '1200' },
+          { to: other(8), contractAddress: other(3), from: WALLET.toLowerCase(), blockNumber: '1300' }, // a send: not counted
         ],
       };
     });
     const until = new Date('2024-12-31T00:00:00Z');
     const out = await fetchEvmWalletActivity({ chain: 'ethereum', wallet: WALLET, etherscanApiKey: KEY, notes: [], fetchImpl: f.impl, rateLimitMs: 0, until, windowDays: 100 });
     expect(out).toMatchObject({ wallet: WALLET, chain: 'ethereum', tokensTraded: 2, windowDays: 100, truncated: false });
+    // The co-trading fingerprint: each bought token's first block; sends are not buys.
+    expect(out?.firstBuys).toEqual({ [other(1)]: 1100, [other(2)]: 1200 });
     const [after, before, list] = f.seen;
     const untilSeconds = until.getTime() / 1000;
     expect(after?.searchParams.get('timestamp')).toBe(String(untilSeconds - 100 * 86_400));

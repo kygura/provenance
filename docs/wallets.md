@@ -41,6 +41,26 @@ how many distinct tokens it bought in a window (`wallets activity`), and:
 - **Unverified**: a wallet with no activity row has no denominator, scores 0,
   and is never matched against a live token.
 
+### The co-trading rule
+
+A multi-wallet bot spreads one operator over several addresses, and each one
+would rank as its own picker. Funding traces miss this when every wallet is
+funded through an exchange. So `wallets activity` keeps, for each EVM wallet,
+the block of its first buy of every token (`wallet_first_buys`, from the same
+explorer read: no extra requests), and `wallets rank` links two tracked wallets
+when at least 5 tokens (`CO_TRADE_MIN_SAME_BLOCK`) were first bought by both in
+the same block and those cover at least half (`CO_TRADE_MIN_SHARE`) of the
+smaller wallet's tokens. Linking is transitive. The best-scoring wallet of a
+cluster stays `tracked` and lists the others in `coTraders`; the rest are
+`excluded` as `co-trading`, with `coTradesWith` naming the lead.
+
+Independent snipers share the odd launch block; a bot farm shares nearly all
+of them. On the first real check, three Binance-funded wallets shared 97 to 99
+same-block first buys of 102 tokens; the two top snipers shared none.
+
+An activity row read before fingerprints existed is re-read once by the next
+`wallets activity`, without `--refresh`.
+
 ### The shared-funder rule
 
 A cabal that keeps launching winners looks like alpha: the same wallets are

@@ -57,6 +57,12 @@ export interface WalletActivity {
   windowDays: number;
   measuredAt: string;
   truncated: boolean;
+  /**
+   * Token contract -> block of the wallet's first buy, from the same read.
+   * EVM only. Two wallets that first-buy the same tokens in the same blocks
+   * are one operator (`coTradingClusters`).
+   */
+  firstBuys?: Record<string, number>;
 }
 
 export type TrackedStatus = 'tracked' | 'unverified' | 'excluded';
@@ -73,6 +79,10 @@ export interface TrackedWallet {
   tokens: string[];
   status: TrackedStatus;
   excludedReason?: string;
+  /** On a cluster's lead: the other wallets merged into it as one operator. */
+  coTraders?: string[];
+  /** On a merged member (`excluded`, reason `co-trading`): the lead it was merged into. */
+  coTradesWith?: string;
   updatedAt: string;
 }
 
@@ -118,6 +128,18 @@ export const RECENCY_BOOST = 1;
 
 /** Scales `raw * hitRate` so typical scores land around 0.1 to 5. */
 export const SCORE_SCALE = 10;
+
+/**
+ * Co-trading: two wallets are one operator when at least this many tokens
+ * were first bought by both in the same block...
+ */
+export const CO_TRADE_MIN_SAME_BLOCK = 5;
+/**
+ * ...and those same-block buys cover at least this share of the smaller
+ * wallet's tokens. Independent snipers share the odd launch block; a
+ * multi-wallet bot shares nearly all of them.
+ */
+export const CO_TRADE_MIN_SHARE = 0.5;
 
 /** Earliness credited to a position with no timing (a holder read at one instant). */
 export const UNTIMED_EARLINESS = 0.5;
@@ -196,6 +218,9 @@ export interface RankInput {
  * - No activity row: `unverified`, score 0. Without a denominator there is no
  *   rank, and such a wallet is never matched against a live token.
  * - `tokensTraded > MAX_TOKENS_TRADED`: excluded as `spray`.
+ * - Tracked wallets whose first buys line up block for block are one
+ *   operator: the best-scoring stays tracked (`coTraders`), the rest are
+ *   excluded as `co-trading` (`coTradesWith`).
  *
  * Only wallets with at least `MIN_WINNERS_HIT` winners are returned.
  */
@@ -254,9 +279,73 @@ export function rankWallets(input: RankInput): TrackedWallet[] {
     out.push({ ...base, score: raw * hitRate * SCORE_SCALE, status: 'tracked', tokensTraded: seen.tokensTraded, hitRate });
   }
 
+  out.sort(
+    (a, b) => b.score - a.score || b.winnersHit - a.winnersHit || (walletKey(a.chain, a.wallet) < walletKey(b.chain, b.wallet) ? -1 : 1),
+  );
+
+  // One operator's wallets count once: the best-scoring member stays tracked,
+  // the rest are excluded and point at it. `out` is sorted, so the first member
+  // met is the lead.
+  const tracked = out.filter((w) => w.status === 'tracked');
+  const clusters = coTradingClusters(
+    tracked.map((w) => ({ key: walletKey(w.chain, w.wallet), firstBuys: activity.get(walletKey(w.chain, w.wallet))?.firstBuys })),
+  );
+  const leadOf = new Map<string, TrackedWallet>();
+  for (const w of tracked) {
+    const root = clusters.get(walletKey(w.chain, w.wallet));
+    if (root === undefined) continue;
+    const lead = leadOf.get(root);
+    if (!lead) {
+      leadOf.set(root, w);
+      continue;
+    }
+    lead.coTraders = [...(lead.coTraders ?? []), w.wallet];
+    w.status = 'excluded';
+    w.excludedReason = 'co-trading';
+    w.coTradesWith = lead.wallet;
+    w.score = 0;
+  }
   return out.sort(
     (a, b) => b.score - a.score || b.winnersHit - a.winnersHit || (walletKey(a.chain, a.wallet) < walletKey(b.chain, b.wallet) ? -1 : 1),
   );
+}
+
+/** Same-block first buys two fingerprints share. */
+export function sameBlockBuys(a: Readonly<Record<string, number>>, b: Readonly<Record<string, number>>): number {
+  let n = 0;
+  for (const [token, block] of Object.entries(a)) if (b[token] === block) n += 1;
+  return n;
+}
+
+/**
+ * Groups wallets whose first buys line up block for block (see
+ * `CO_TRADE_MIN_SAME_BLOCK`, `CO_TRADE_MIN_SHARE`). Returns wallet key ->
+ * cluster id for wallets in a cluster of two or more; others are absent.
+ * Wallets without a fingerprint never link. Linking is transitive.
+ */
+export function coTradingClusters(wallets: readonly { key: string; firstBuys?: Readonly<Record<string, number>> }[]): Map<string, string> {
+  const withPrints = wallets.filter((w) => w.firstBuys && Object.keys(w.firstBuys).length >= CO_TRADE_MIN_SAME_BLOCK);
+  const parent = new Map<string, string>();
+  const find = (k: string): string => {
+    let root = k;
+    while (parent.has(root) && parent.get(root) !== root) root = parent.get(root)!;
+    parent.set(k, root);
+    return root;
+  };
+  for (let i = 0; i < withPrints.length; i++) {
+    for (let j = i + 1; j < withPrints.length; j++) {
+      const a = withPrints[i]!;
+      const b = withPrints[j]!;
+      const shared = sameBlockBuys(a.firstBuys!, b.firstBuys!);
+      const smaller = Math.min(Object.keys(a.firstBuys!).length, Object.keys(b.firstBuys!).length);
+      if (shared >= CO_TRADE_MIN_SAME_BLOCK && shared / smaller >= CO_TRADE_MIN_SHARE) parent.set(find(a.key), find(b.key));
+    }
+  }
+  const size = new Map<string, number>();
+  for (const w of withPrints) size.set(find(w.key), (size.get(find(w.key)) ?? 0) + 1);
+  const out = new Map<string, string>();
+  for (const w of withPrints) if ((size.get(find(w.key)) ?? 0) >= 2) out.set(w.key, find(w.key));
+  return out;
 }
 
 export interface MatchInput {

@@ -275,7 +275,7 @@ describe('wallets activity', () => {
     const history = noHistory({
       fetchWalletActivity: async (input) => {
         calls.push({ wallet: input.wallet, until: input.until });
-        return { wallet: input.wallet, chain: input.chain, tokensTraded: 7, windowDays: 365, measuredAt: NOW.toISOString(), truncated: false };
+        return { wallet: input.wallet, chain: input.chain, tokensTraded: 7, windowDays: 365, measuredAt: NOW.toISOString(), truncated: false, firstBuys: {} };
       },
     });
     const { ctx, store } = make({ keys: { etherscan: 'E' }, history });
@@ -414,14 +414,14 @@ describe('wallets activity', () => {
     const history = noHistory({
       fetchWalletActivity: async (input) => {
         calls.push(input.wallet);
-        return { wallet: input.wallet, chain: input.chain, tokensTraded: 1, windowDays: 365, measuredAt: NOW.toISOString(), truncated: false };
+        return { wallet: input.wallet, chain: input.chain, tokensTraded: 1, windowDays: 365, measuredAt: NOW.toISOString(), truncated: false, firstBuys: {} };
       },
     });
     const { ctx, store } = make({ keys: { etherscan: 'E' }, history });
     store.winners = [eth, brett];
     for (const w of ['0xa', '0xb', '0xc']) store.walletPositions.push(pos(w, eth, 'ethereum'), pos(w, { tokenId: eth.tokenId + 'x' }, 'ethereum'));
     store.winners.push({ ...eth, tokenId: eth.tokenId + 'x' });
-    const act = (wallet: string, measuredAt: string): WalletActivity => ({ wallet, chain: 'ethereum', tokensTraded: 3, windowDays: 365, measuredAt, truncated: false });
+    const act = (wallet: string, measuredAt: string): WalletActivity => ({ wallet, chain: 'ethereum', tokensTraded: 3, windowDays: 365, measuredAt, truncated: false, firstBuys: {} });
     store.walletActivity = [act('0xa', '2026-05-20T00:00:00.000Z'), act('0xb', '2026-01-01T00:00:00.000Z')];
     await walletsActivity(ctx, { max: 1 });
     expect(calls).toEqual(['0xb']); // 0xa is fresh; 0xb stale comes first, capped at 1
@@ -496,6 +496,32 @@ describe('wallets rank and show', () => {
     expect(infrastructureReason('5tzFkiKscXHK5ZXCGbXZxdw7gTjjD1mBwuoFbhUvuAi9', 'solana')).toBe('cex:binance');
     expect(infrastructureReason('0x000000000000000000000000000000000000dEaD', 'base')).toBe('burn');
     expect(infrastructureReason('0xsomebody', 'ethereum')).toBeUndefined();
+  });
+});
+
+describe('wallets activity fingerprints', () => {
+  test('a fresh EVM row with no fingerprint is read again; spray rows are left alone', async () => {
+    const w1 = winner('ethereum', PEPE, 'PEPE', '2024-03-01T00:00:00.000Z');
+    const w2 = winner('ethereum', '0xE0f63a424a4439cBE457D80E4f4b51ad25b2c56C', 'SPX', '2024-04-01T00:00:00.000Z');
+    const seen: string[] = [];
+    const m = make({
+      keys: { etherscan: 'k' },
+      history: noHistory({
+        fetchWalletActivity: async (input) => {
+          seen.push(input.wallet);
+          return { wallet: input.wallet, chain: input.chain, tokensTraded: 3, windowDays: 365, measuredAt: NOW.toISOString(), truncated: false, firstBuys: { '0xt': 1 } };
+        },
+      }),
+    });
+    const p = (wallet: string, tokenId: string): WalletPosition => ({ wallet, chain: 'ethereum', tokenId, role: 'early-buyer', rank: 1, minutesAfterLaunch: 2 });
+    m.store.winners = [w1, w2];
+    m.store.walletPositions = [p('0xold', w1.tokenId), p('0xold', w2.tokenId), p('0xspray', w1.tokenId), p('0xspray', w2.tokenId), p('0xdone', w1.tokenId), p('0xdone', w2.tokenId)];
+    const row = (wallet: string, tokensTraded: number, firstBuys?: Record<string, number>): WalletActivity => ({
+      wallet, chain: 'ethereum', tokensTraded, windowDays: 365, measuredAt: NOW.toISOString(), truncated: false, ...(firstBuys ? { firstBuys } : {}),
+    });
+    m.store.walletActivity = [row('0xold', 3), row('0xspray', MAX_TOKENS_TRADED + 1), row('0xdone', 3, { '0xt': 1 })];
+    await walletsActivity(m.ctx, {});
+    expect(seen).toEqual(['0xold']);
   });
 });
 

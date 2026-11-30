@@ -90,6 +90,18 @@ describe('wallet activity', () => {
   });
 });
 
+describe('wallet first buys', () => {
+  test('the fingerprint round-trips with its activity row, and a row without one clears it', async () => {
+    const store = await open();
+    const a: WalletActivity = { wallet: '0xAbC', chain: 'ethereum', tokensTraded: 2, windowDays: 365, measuredAt: '2026-01-01T00:00:00.000Z', truncated: false };
+    await store.saveWalletActivity([{ ...a, firstBuys: { '0xt1': 100, '0xt2': 205 } }]);
+    expect((await store.listWalletActivity())[0]?.firstBuys).toEqual({ '0xt1': 100, '0xt2': 205 });
+    await store.saveWalletActivity([a]);
+    expect((await store.listWalletActivity())[0]?.firstBuys).toBeUndefined();
+    await store.close();
+  });
+});
+
 describe('tracked wallets', () => {
   const tracked = (wallet: string, score: number, status: TrackedWallet['status'] = 'tracked'): TrackedWallet => ({
     wallet,

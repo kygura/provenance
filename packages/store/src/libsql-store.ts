@@ -28,7 +28,7 @@ import type {
   WatchQuery,
   WinnerToken,
 } from '@provenance/core';
-import { createLogger, OPEN_SETUP_STATUSES, outcomeMaxLagHours, silentLogger } from '@provenance/core';
+import { createLogger, OPEN_SETUP_STATUSES, outcomeMaxLagHours, silentLogger, walletKey } from '@provenance/core';
 import {
   activityRowArgs,
   alertRowArgs,
@@ -964,8 +964,8 @@ export class LibsqlStore implements ProvenanceStore {
   }
 
   async saveWalletActivity(rows: WalletActivity[]): Promise<void> {
-    await this.write(
-      rows.map((row) => ({
+    await this.write([
+      ...rows.map((row) => ({
         sql: `INSERT INTO wallet_activity (wallet_key, wallet, chain, tokens_traded, window_days, truncated, measured_at)
               VALUES (?, ?, ?, ?, ?, ?, ?)
               ON CONFLICT(wallet_key) DO UPDATE SET
@@ -975,11 +975,25 @@ export class LibsqlStore implements ProvenanceStore {
                 measured_at = excluded.measured_at`,
         args: activityRowArgs(row),
       })),
-    );
+      // The fingerprint rides with the count it was read with: a row measured
+      // without one (a contract marker, Solana) clears any stale fingerprint.
+      ...rows.map((row) =>
+        row.firstBuys
+          ? {
+              sql: `INSERT INTO wallet_first_buys (wallet_key, data_json, measured_at) VALUES (?, ?, ?)
+                    ON CONFLICT(wallet_key) DO UPDATE SET data_json = excluded.data_json, measured_at = excluded.measured_at`,
+              args: [walletKey(row.chain, row.wallet), JSON.stringify(row.firstBuys), row.measuredAt],
+            }
+          : { sql: 'DELETE FROM wallet_first_buys WHERE wallet_key = ?', args: [walletKey(row.chain, row.wallet)] },
+      ),
+    ]);
   }
 
   async listWalletActivity(): Promise<WalletActivity[]> {
-    const rows = await this.all('SELECT * FROM wallet_activity ORDER BY wallet_key ASC');
+    const rows = await this.all(
+      `SELECT a.*, f.data_json AS first_buys_json FROM wallet_activity a
+       LEFT JOIN wallet_first_buys f ON f.wallet_key = a.wallet_key ORDER BY a.wallet_key ASC`,
+    );
     return rows.map((row) => rowToActivity(row as SqlRow));
   }
 
