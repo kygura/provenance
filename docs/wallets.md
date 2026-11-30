@@ -1,5 +1,11 @@
 # Wallet crossover ("smart money")
 
+> **Parked (off by default).** Runs only compare live tokens with the tracked
+> list, and the brief only shows matches, when `WALLETS_MATCH` is set. The
+> first full pass found mostly bots (a launch-block sniper, a two-wallet bot,
+> a five-wallet farm), most of them dormant since mid-2024, on a small sample
+> of 46 winners. The manual `wallets` commands and stored tables still work.
+
 Evidence, not a score input. `rules.ts` and `scoring.ts` do not read any of
 this: tracked-wallet matches are stored on the chain analysis
 (`chain_analysis.data_json` → `smartMoney`) and shown as one line in the brief.

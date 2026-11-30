@@ -238,7 +238,7 @@ export async function runLaunchLane(launches: TokenSnapshot[], ctx: LaunchLaneCo
 
   let checker: AnchorChecker | undefined;
   let researcher: ProvenanceResearcher | undefined;
-  const tracked = await loadTrackedIndex(store, log);
+  const tracked = app.walletsMatch ? await loadTrackedIndex(store, log) : new Map();
   const alerts = await mapLimit(selected, ctx.concurrency, async (snapshot): Promise<Alert | null> => {
     const tokenLog = log.child(`launch:${snapshot.symbol || snapshot.tokenId}`);
     try {

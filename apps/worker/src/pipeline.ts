@@ -300,7 +300,7 @@ export async function runPipeline(
     // ---- Stage 3-5: per-token treatment, bounded and budgeted ----------------
     let researcher: ProvenanceResearcher | undefined;
     let researcherFailed = false;
-    const tracked = await loadTrackedIndex(store, log);
+    const tracked = app.walletsMatch ? await loadTrackedIndex(store, log) : new Map();
     outcomes = await mapLimit(selected, concurrency, async (snapshot): Promise<TokenOutcome> => {
       const tokenLog = log.child(snapshot.symbol || snapshot.tokenId);
       try {
