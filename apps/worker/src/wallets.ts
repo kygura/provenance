@@ -20,11 +20,13 @@ import {
   type WalletActivity,
   type WalletPosition,
   type WinnerToken,
+  MAX_TOKENS_TRADED,
   MIN_WINNERS_HIT,
   isEvm,
   normalizeChain,
   rankWallets,
   shortAddress,
+  silentLogger,
   tokenId,
   walletKey,
 } from '@provenance/core';
@@ -34,9 +36,12 @@ import {
   fetchSolanaEarlyBuyers,
   fetchSolanaTopHolders,
   fetchWalletActivity,
+  HttpRpcTransport,
   labelIsExcluded,
   lookupAddress,
+  RpcClient,
 } from '@provenance/chain';
+import { evmHistoryNeedsKey, getRequestCounts, resetHistoryState } from '@provenance/chain/history';
 import { parseDexScreenerPairs } from '@provenance/sources';
 import type { PairFetcher } from './outcomes';
 
@@ -59,6 +64,49 @@ export interface WalletsDeps {
     fetchSolanaTopHolders: typeof fetchSolanaTopHolders;
     fetchWalletActivity: typeof fetchWalletActivity;
   };
+  /**
+   * Which of `addresses` (lowercase) hold contract code on `chain`. Optional:
+   * the real run falls back to `eth_getCode` over the configured RPC. Must not
+   * throw; an address it cannot decide is left out.
+   */
+  isContract?: (chain: Chain, addresses: readonly string[]) => Promise<Set<string>>;
+}
+
+/** Wallets per `eth_getCode` batch. */
+const CODE_CHECK_BATCH = 50;
+
+/**
+ * Contracts among `addresses`, by `eth_getCode` through the same RPC client
+ * the analyser uses (RPC_ETHEREUM / RPC_BASE, else the public defaults). A
+ * failed call or batch decides nothing: the wallet stays in the normal path.
+ * EIP-7702 delegated accounts (code `0xef0100…`) are still someone's EOA.
+ */
+export async function rpcContractCheck(app: AppConfig, chain: Chain, addresses: readonly string[]): Promise<Set<string>> {
+  const found = new Set<string>();
+  const table = app.rpc as unknown as Record<string, string[] | undefined>;
+  const endpoints = table[chain] ?? [];
+  if (endpoints.length === 0 || addresses.length === 0) return found;
+  const client = new RpcClient({
+    endpoints,
+    transport: new HttpRpcTransport(),
+    logger: silentLogger,
+    timeoutMs: 15_000,
+    rateLimitMs: 150,
+    attempts: 2,
+  });
+  for (let i = 0; i < addresses.length; i += CODE_CHECK_BATCH) {
+    const batch = addresses.slice(i, i + CODE_CHECK_BATCH);
+    try {
+      const results = await client.callMany(batch.map((address) => ({ method: 'eth_getCode', params: [address, 'latest'] })));
+      batch.forEach((address, index) => {
+        const code = results[index]?.result;
+        if (typeof code === 'string' && code !== '0x' && code !== '0x0' && !code.toLowerCase().startsWith('0xef0100')) found.add(address);
+      });
+    } catch {
+      // The check is an optimisation; never block on it.
+    }
+  }
+  return found;
 }
 
 export const realHistory: WalletsDeps['history'] = {
@@ -87,11 +135,18 @@ export interface WalletsFlags {
 
 const SOLANA_SKIP = 'solana skipped: HELIUS_API_KEY not set';
 
+/** One line: approximate explorer requests this command sent, per host. */
+function printRequestCounts(print: (line: string) => void): void {
+  const counts = getRequestCounts();
+  print(`explorer requests (approx): etherscan ${counts.etherscan}, blockscout ${counts.blockscout}`);
+}
+
 /** Which key a chain needs, and whether we have it. Undefined = no reader for that chain at all. */
 function keyStatus(app: AppConfig, chain: Chain): { ok: boolean; message: string } | undefined {
   if (chain === 'solana') return { ok: Boolean(app.heliusApiKey?.trim()), message: SOLANA_SKIP };
   if (ETHERSCAN_CHAIN_IDS[chain] !== undefined) {
-    return { ok: Boolean(app.etherscanApiKey?.trim()), message: `${chain} skipped: ETHERSCAN_API_KEY not set` };
+    // Base is read from Blockscout, which needs no key.
+    return { ok: !evmHistoryNeedsKey(chain) || Boolean(app.etherscanApiKey?.trim()), message: `${chain} skipped: ETHERSCAN_API_KEY not set` };
   }
   return undefined;
 }
@@ -237,6 +292,7 @@ export async function walletsBackfill(ctx: WalletsContext, flags: WalletsFlags):
   }
   const limit = flags.limit ?? DEFAULT_BACKFILL_LIMIT;
   const skip = new SkipOnce(print);
+  resetHistoryState();
   let done = 0;
   for (const winner of targets) {
     const keys = keyStatus(app, winner.chain);
@@ -293,6 +349,7 @@ export async function walletsBackfill(ctx: WalletsContext, flags: WalletsFlags):
     if (launchedAt && !winner.launchedAt) await store.saveWinners([{ ...winner, launchedAt }]);
   }
   print(`${ctx.dryRun ? 'dry run: ' : ''}backfilled ${done} of ${targets.length} winner(s)${ctx.dryRun ? '; nothing written' : ''}`);
+  printRequestCounts(print);
   return 0;
 }
 
@@ -334,9 +391,11 @@ export async function walletsActivity(ctx: WalletsContext, flags: WalletsFlags):
   for (const a of existing) {
     if (now.getTime() - Date.parse(a.measuredAt) < ACTIVITY_MAX_AGE_DAYS * 86_400_000) fresh.set(walletKey(a.chain, a.wallet), a);
   }
-  const todo = candidateWallets(positions, new Set(winners.map((w) => w.tokenId)))
-    .filter((c) => !fresh.has(walletKey(c.chain, c.wallet)))
-    .slice(0, Math.max(0, flags.max ?? DEFAULT_ACTIVITY_MAX));
+  const wanted = candidateWallets(positions, new Set(winners.map((w) => w.tokenId))).filter((c) => !fresh.has(walletKey(c.chain, c.wallet)));
+  // Known infrastructure (exchange, router, pool, burn) is excluded by rank anyway: no request for it.
+  const candidates = wanted.filter((c) => infrastructureReason(c.wallet, c.chain) === undefined);
+  if (wanted.length > candidates.length) print(`dropped ${wanted.length - candidates.length} known excluded wallet(s) before any request`);
+  const todo = candidates.slice(0, Math.max(0, flags.max ?? DEFAULT_ACTIVITY_MAX));
   if (todo.length === 0) {
     print(`nothing to measure: no wallet with ${MIN_WINNERS_HIT}+ winners lacks a recent activity row`);
     return 0;
@@ -346,11 +405,37 @@ export async function walletsActivity(ctx: WalletsContext, flags: WalletsFlags):
   const rows: WalletActivity[] = [];
   let failed = 0;
   let skipped = 0;
+  resetHistoryState();
+
+  // Contracts (MEV bots, routers) are not people to learn from. One batched
+  // eth_getCode per chain over RPC; if it fails, every wallet takes the normal path.
+  const contracts = new Set<string>();
+  const check = ctx.deps.isContract ?? ((chain: Chain, addresses: readonly string[]) => rpcContractCheck(app, chain, addresses));
+  for (const chain of new Set(todo.map((c) => c.chain))) {
+    if (!isEvm(chain) || !keyStatus(app, chain)?.ok) continue;
+    const addresses = todo.filter((c) => c.chain === chain).map((c) => c.wallet.toLowerCase());
+    try {
+      for (const address of await check(chain, addresses)) contracts.add(walletKey(chain, address));
+    } catch {
+      // never block on it
+    }
+  }
+  let contractRows = 0;
+
   for (const candidate of todo) {
     const keys = keyStatus(app, candidate.chain);
     if (!keys || !keys.ok) {
       skip.say(keys ? keys.message : `${candidate.chain} skipped: no activity reader for this chain`);
       skipped += 1;
+      continue;
+    }
+    if (contracts.has(walletKey(candidate.chain, candidate.wallet.toLowerCase()))) {
+      // `excludedReason` is derived inside rankWallets (core), which this change
+      // does not touch, so the row carries a marker rankWallets already acts on:
+      // a count past MAX_TOKENS_TRADED lands the wallet in `excluded` (reason
+      // `spray`). `truncated` says the number is not a real count.
+      rows.push({ wallet: candidate.wallet, chain: candidate.chain, tokensTraded: MAX_TOKENS_TRADED + 1, windowDays: ACTIVITY_WINDOW_DAYS, measuredAt: now.toISOString(), truncated: true });
+      contractRows += 1;
       continue;
     }
     const notes: string[] = [];
@@ -379,8 +464,10 @@ export async function walletsActivity(ctx: WalletsContext, flags: WalletsFlags):
   if (!ctx.dryRun && rows.length > 0) await store.saveWalletActivity(rows);
   print(
     `${ctx.dryRun ? 'dry run: ' : ''}measured ${rows.length} of ${todo.length} wallet(s)` +
+      `${contractRows > 0 ? `, ${contractRows} contract(s) recorded as excluded without an explorer call` : ''}` +
       `${skipped > 0 ? `, ${skipped} skipped for a missing key` : ''}${failed > 0 ? `, ${failed} failed` : ''}${ctx.dryRun ? '; nothing written' : ''}`,
   );
+  printRequestCounts(print);
   return 0;
 }
 

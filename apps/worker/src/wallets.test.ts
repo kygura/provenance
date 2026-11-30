@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { loadConfig, type AppConfig, type WalletActivity, type WalletPosition } from '@provenance/core';
+import { MAX_TOKENS_TRADED, loadConfig, type AppConfig, type WalletActivity, type WalletPosition } from '@provenance/core';
 import { FakeStore } from './test-fakes';
 import {
   activityWindowEnd,
@@ -45,7 +45,7 @@ function noHistory(overrides: Partial<WalletsDeps['history']> = {}): WalletsDeps
   };
 }
 
-function make(opts: { keys?: { etherscan?: string; helius?: string }; table?: Record<string, unknown[]>; history?: WalletsDeps['history']; dryRun?: boolean } = {}) {
+function make(opts: { keys?: { etherscan?: string; helius?: string }; table?: Record<string, unknown[]>; history?: WalletsDeps['history']; isContract?: WalletsDeps['isContract']; dryRun?: boolean } = {}) {
   const store = new FakeStore();
   const lines: string[] = [];
   const ctx: WalletsContext = {
@@ -54,7 +54,7 @@ function make(opts: { keys?: { etherscan?: string; helius?: string }; table?: Re
     print: (line) => lines.push(line),
     dryRun: opts.dryRun ?? false,
     now: NOW,
-    deps: { fetchPairs: pairs(opts.table ?? {}), history: opts.history ?? noHistory() },
+    deps: { fetchPairs: pairs(opts.table ?? {}), history: opts.history ?? noHistory(), isContract: opts.isContract ?? (async () => new Set<string>()) },
   };
   return { ctx, store, lines };
 }
@@ -154,11 +154,25 @@ describe('wallets backfill', () => {
     expect(seen[0]).toMatchObject({ chain: 'base', token: BRETT, pools: ['0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'], limit: 200 });
   });
 
-  test('without ETHERSCAN_API_KEY an EVM chain is skipped by name, once', async () => {
-    const { ctx, store, lines } = make({ keys: { helius: 'H' } });
-    store.winners = [brett, winner('base', '0x4ed4E862860beD51a9570b96d89aF5E1B0Efefed', 'DEGEN')];
+  test('without ETHERSCAN_API_KEY ethereum is skipped by name, once; base still runs (Blockscout needs no key)', async () => {
+    const seen: string[] = [];
+    const history = noHistory({
+      fetchEvmEarlyBuyers: async (input) => {
+        seen.push(input.chain);
+        return { positions: [] };
+      },
+    });
+    const { ctx, store, lines } = make({ keys: { helius: 'H' }, history });
+    store.winners = [
+      brett,
+      winner('base', '0x4ed4E862860beD51a9570b96d89aF5E1B0Efefed', 'DEGEN'),
+      winner('ethereum', PEPE, 'PEPE'),
+      winner('ethereum', '0xE0f63a424a4439cBE457D80E4f4b51ad25b2c56C', 'SPX'),
+    ];
     await walletsBackfill(ctx, {});
-    expect(lines.filter((l) => l.includes('skipped'))).toEqual(['base skipped: ETHERSCAN_API_KEY not set']);
+    expect(lines.filter((l) => l.includes('skipped'))).toEqual(['ethereum skipped: ETHERSCAN_API_KEY not set']);
+    expect(seen).toEqual(['base', 'base']);
+    expect(lines.some((l) => l.startsWith('explorer requests (approx):'))).toBe(true);
     expect(store.walletPositions).toEqual([]);
   });
 
@@ -220,6 +234,75 @@ describe('wallets activity', () => {
     // Window ends 30 days after the newest launch (2024-03-01), not now.
     expect(calls[0]?.until?.toISOString()).toBe('2024-03-31T00:00:00.000Z');
     expect(calls[0]?.windowDays).toBe(365);
+  });
+
+  test('base wallets are measured without ETHERSCAN_API_KEY', async () => {
+    const calls: string[] = [];
+    const history = noHistory({
+      fetchWalletActivity: async (input) => {
+        calls.push(`${input.chain}:${input.wallet}`);
+        return { wallet: input.wallet, chain: input.chain, tokensTraded: 4, windowDays: 365, measuredAt: NOW.toISOString(), truncated: false };
+      },
+    });
+    const { ctx, store, lines } = make({ history });
+    const degen = winner('base', '0x4ed4E862860beD51a9570b96d89aF5E1B0Efefed', 'DEGEN', '2024-03-01T00:00:00.000Z');
+    store.winners = [brett, degen, eth];
+    store.walletPositions = [pos('0xb1', brett, 'base'), pos('0xb1', degen, 'base'), pos('0xe1', eth, 'ethereum'), pos('0xe1', { tokenId: 'ethereum:0xzz' }, 'ethereum')];
+    await walletsActivity(ctx, {});
+    expect(calls).toEqual(['base:0xb1']);
+    expect(lines.filter((l) => l.includes('skipped'))).toEqual([]);
+  });
+
+  test('known excluded wallets are dropped before any request, with one line saying how many', async () => {
+    const calls: string[] = [];
+    const history = noHistory({
+      fetchWalletActivity: async (input) => {
+        calls.push(input.wallet);
+        return { wallet: input.wallet, chain: input.chain, tokensTraded: 4, windowDays: 365, measuredAt: NOW.toISOString(), truncated: false };
+      },
+    });
+    const { ctx, store, lines } = make({ keys: { etherscan: 'E' }, history });
+    const other = { ...eth, tokenId: `${eth.tokenId}x` };
+    store.winners = [eth, other];
+    const BURN = '0x000000000000000000000000000000000000dead';
+    const ROUTER = '0x7a250d5630b4cf539739df2c5dacb4c659f2488d';
+    for (const w of [BURN, ROUTER, '0xperson']) store.walletPositions.push(pos(w, eth, 'ethereum'), pos(w, other, 'ethereum'));
+    await walletsActivity(ctx, {});
+    expect(calls).toEqual(['0xperson']);
+    expect(lines.filter((l) => l.startsWith('dropped'))).toEqual(['dropped 2 known excluded wallet(s) before any request']);
+  });
+
+  test('contracts get an excluded-by-rank row and cost no explorer call; a failed RPC check changes nothing', async () => {
+    const calls: string[] = [];
+    const history = noHistory({
+      fetchWalletActivity: async (input) => {
+        calls.push(input.wallet);
+        return { wallet: input.wallet, chain: input.chain, tokensTraded: 4, windowDays: 365, measuredAt: NOW.toISOString(), truncated: false };
+      },
+    });
+    const other = { ...eth, tokenId: `${eth.tokenId}x` };
+    const seed = (store: FakeStore) => {
+      store.winners = [eth, other];
+      for (const w of ['0xbot', '0xperson']) store.walletPositions.push(pos(w, eth, 'ethereum'), pos(w, other, 'ethereum'));
+    };
+    const asked: string[][] = [];
+    const ok = make({ keys: { etherscan: 'E' }, history, isContract: async (_chain, addresses) => { asked.push([...addresses]); return new Set(['0xbot']); } });
+    seed(ok.store);
+    await walletsActivity(ok.ctx, {});
+    expect(asked).toEqual([['0xbot', '0xperson']]); // one batch per chain
+    expect(calls).toEqual(['0xperson']);
+    const bot = ok.store.walletActivity.find((a) => a.wallet === '0xbot');
+    expect(bot?.tokensTraded).toBeGreaterThan(MAX_TOKENS_TRADED);
+    expect(ok.lines.some((l) => l.includes('1 contract(s)'))).toBe(true);
+
+    await walletsRank(ok.ctx);
+    expect(ok.store.trackedWallets.find((w) => w.wallet === '0xbot')).toMatchObject({ status: 'excluded' });
+
+    calls.length = 0;
+    const broken = make({ keys: { etherscan: 'E' }, history, isContract: async () => { throw new Error('rpc down'); } });
+    seed(broken.store);
+    await walletsActivity(broken.ctx, {});
+    expect(calls.sort()).toEqual(['0xbot', '0xperson']);
   });
 
   test('a fresh row is not re-measured, a stale one is, and --max caps the work', async () => {
