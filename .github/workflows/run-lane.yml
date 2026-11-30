@@ -183,7 +183,8 @@ jobs:
           MAX_MARKET_CAP_USD: ${{ vars.MAX_MARKET_CAP_USD }}
           REANALYSE_AFTER_HOURS: ${{ vars.REANALYSE_AFTER_HOURS }}
           ALERT_SCORE_THRESHOLD: ${{ vars.ALERT_SCORE_THRESHOLD }}
-          PROVENANCE_CHAINS: ${{ vars.PROVENANCE_CHAINS }}
+          # Owner's chains unless the dashboard (repo variable) says otherwise.
+          PROVENANCE_CHAINS: ${{ vars.PROVENANCE_CHAINS || 'solana,ethereum,base' }}
           # Launch lane
           LAUNCHES_LOOKBACK_HOURS: ${{ vars.LAUNCHES_LOOKBACK_HOURS }}
           LAUNCHES_MAX_CATALOG_PER_RUN: ${{ vars.LAUNCHES_MAX_CATALOG_PER_RUN }}
