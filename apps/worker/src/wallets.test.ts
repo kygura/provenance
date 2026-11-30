@@ -264,9 +264,42 @@ describe('wallets activity', () => {
     expect(calls.map((c) => c.wallet)).toEqual(['0xbbb']);
     expect(lines.filter((l) => l.includes('solana skipped'))).toEqual(['solana skipped: HELIUS_API_KEY not set']);
     expect(store.walletActivity.map((a) => a.wallet)).toEqual(['0xbbb']);
-    // Window ends 30 days after the newest launch (2024-03-01), not now.
+    // No buy times stored: the window ends 30 days after this wallet's latest winner launch (2024-03-01), not now.
     expect(calls[0]?.until?.toISOString()).toBe('2024-03-31T00:00:00.000Z');
     expect(calls[0]?.windowDays).toBe(365);
+  });
+
+  test('each wallet is measured over a window ending 30 days after its own latest winner entry; --refresh re-measures fresh rows', async () => {
+    const calls: { wallet: string; until?: Date }[] = [];
+    const history = noHistory({
+      fetchWalletActivity: async (input) => {
+        calls.push({ wallet: input.wallet, until: input.until });
+        return { wallet: input.wallet, chain: input.chain, tokensTraded: 7, windowDays: 365, measuredAt: NOW.toISOString(), truncated: false };
+      },
+    });
+    const { ctx, store } = make({ keys: { etherscan: 'E' }, history });
+    const old = winner('ethereum', '0x0000000000000000000000000000000000000a01', 'OLD', '2023-04-01T00:00:00.000Z');
+    const recent = winner('ethereum', '0x0000000000000000000000000000000000000a02', 'NEW', '2025-01-10T00:00:00.000Z');
+    store.winners = [eth, old, recent];
+    const at = (wallet: string, w: { tokenId: string }, firstBuyAt: string): WalletPosition => ({ ...pos(wallet, w, 'ethereum'), firstBuyAt });
+    store.walletPositions = [
+      // An early-2023 wallet: judged on 2022-23, not on the 2025 winner's era.
+      at('0xold', old, '2023-04-01T00:05:00.000Z'),
+      at('0xold', eth, '2023-05-02T10:00:00.000Z'),
+      // A 2025 wallet.
+      at('0xnew', eth, '2024-03-01T00:01:00.000Z'),
+      at('0xnew', recent, '2025-01-10T01:00:00.000Z'),
+    ];
+    await walletsActivity(ctx, {});
+    const until = Object.fromEntries(calls.map((c) => [c.wallet, c.until?.toISOString()]));
+    expect(until).toEqual({ '0xold': '2023-06-02T00:00:00.000Z', '0xnew': '2025-02-10T00:00:00.000Z' });
+
+    // Rows are fresh now: a second run measures nothing, --refresh measures both again.
+    calls.length = 0;
+    await walletsActivity(ctx, {});
+    expect(calls).toEqual([]);
+    await walletsActivity(ctx, { refresh: true });
+    expect(calls.map((c) => c.wallet).sort()).toEqual(['0xnew', '0xold']);
   });
 
   test('base wallets are skipped before any request: one line, counted as skipped, other chains still measured', async () => {

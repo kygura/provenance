@@ -70,9 +70,13 @@ them runs in a scheduled workflow.
    Solana: Helius transactions of the mint) and, on Solana, current top
    holders. The first buy also fills in the winner's `launchedAt`.
 3. **activity**: for wallets in 2+ winners with no activity row (or one older
-   than 30 days), most winners first, up to `--max`. The window is one year
-   ending 30 days after the newest winner's launch, not "the last year":
-   selectiveness in the winners' era is what matters.
+   than 30 days; `--refresh` re-measures those too), most winners first, up
+   to `--max`. Each wallet gets its own window: one year ending 30 days after
+   its own latest winner entry (its first buy, else that winner's launch),
+   rounded up to a UTC day. Not "the last year", and not the era of the
+   newest winner: a wallet early in 2023 is judged on what it traded around
+   then. With no entry time known it falls back to the year ending 30 days
+   after the newest winner's launch.
 4. **rank**: ranks everything stored and replaces the `tracked_wallets` table.
 5. **show**: prints the table, or one wallet and the winners it hit.
 
@@ -150,8 +154,8 @@ prints Helius's error as a note and writes nothing for that token.
 
 Frugality rules (the explorer key is shared and small):
 
-- The activity window is resolved to blocks once per chain per run, not twice
-  per wallet.
+- Window ends are rounded to a UTC day, and block lookups are cached per
+  (chain, timestamp), so wallets whose windows end the same day share them.
 - A wallet's transfers stop paging once it has received more than 1500
   distinct tokens (it would be excluded as spray anyway); the row is marked
   `truncated`.

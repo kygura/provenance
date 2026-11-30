@@ -33,6 +33,10 @@ on:
         description: 'backfill: early buyers per winner (default 200)'
         type: string
         default: ''
+      refresh:
+        description: 'activity: re-measure wallets whose row is still fresh'
+        type: boolean
+        default: false
       max:
         description: 'activity: wallets to measure (default 300)'
         type: string
@@ -83,6 +87,7 @@ jobs:
           [ -n "$INPUT_LIMIT" ] && args+=(--limit "$INPUT_LIMIT")
           [ -n "$INPUT_MAX" ] && args+=(--max "$INPUT_MAX")
           [ -n "$INPUT_TOP" ] && args+=(--top "$INPUT_TOP")
+          [ "$INPUT_REFRESH" = "true" ] && args+=(--refresh)
           bun run apps/worker/src/cli.ts "${args[@]}" 2>&1 | tee wallets.log
         env:
           INPUT_COMMAND: ${{ inputs.command }}
@@ -91,6 +96,7 @@ jobs:
           INPUT_LIMIT: ${{ inputs.limit }}
           INPUT_MAX: ${{ inputs.max }}
           INPUT_TOP: ${{ inputs.top }}
+          INPUT_REFRESH: ${{ inputs.refresh }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           DATABASE_AUTH_TOKEN: ${{ secrets.DATABASE_AUTH_TOKEN }}
           ETHERSCAN_API_KEY: ${{ secrets.ETHERSCAN_API_KEY }}

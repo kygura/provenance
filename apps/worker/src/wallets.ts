@@ -134,6 +134,8 @@ export interface WalletsFlags {
   max?: number;
   top?: number;
   wallet?: string;
+  /** activity: re-measure wallets whose row is still fresh. */
+  refresh?: boolean;
 }
 
 const SOLANA_SKIP = 'solana skipped: HELIUS_API_KEY not set';
@@ -371,18 +373,29 @@ export async function walletsBackfill(ctx: WalletsContext, flags: WalletsFlags):
 // ---------------------------------------------------------------- activity
 
 /** Distinct winners per wallet, from stored positions, for wallets worth measuring. */
-function candidateWallets(positions: readonly WalletPosition[], winnerIds: ReadonlySet<string>): { wallet: string; chain: Chain; hits: number }[] {
-  const byKey = new Map<string, { wallet: string; chain: Chain; tokens: Set<string> }>();
+interface Candidate {
+  wallet: string;
+  chain: Chain;
+  hits: number;
+  /** Latest winner entry (ms): its first buy, else that winner's launch. NaN when neither is known. */
+  lastEntry: number;
+}
+
+function candidateWallets(positions: readonly WalletPosition[], winners: ReadonlyMap<string, WinnerToken>): Candidate[] {
+  const byKey = new Map<string, { wallet: string; chain: Chain; tokens: Set<string>; lastEntry: number }>();
   for (const p of positions) {
-    if (!winnerIds.has(p.tokenId)) continue;
+    const winner = winners.get(p.tokenId);
+    if (!winner) continue;
     const key = walletKey(p.chain, p.wallet);
-    const entry = byKey.get(key) ?? { wallet: p.wallet, chain: p.chain, tokens: new Set<string>() };
+    const entry = byKey.get(key) ?? { wallet: p.wallet, chain: p.chain, tokens: new Set<string>(), lastEntry: Number.NaN };
     entry.chain = preferredChain(entry.chain, p.chain);
     entry.tokens.add(p.tokenId);
+    const at = Date.parse(p.firstBuyAt ?? winner.launchedAt ?? '');
+    if (Number.isFinite(at) && !(at <= entry.lastEntry)) entry.lastEntry = at;
     byKey.set(key, entry);
   }
   return [...byKey.values()]
-    .map((e) => ({ wallet: e.wallet, chain: e.chain, hits: e.tokens.size }))
+    .map((e) => ({ wallet: e.wallet, chain: e.chain, hits: e.tokens.size, lastEntry: e.lastEntry }))
     .filter((e) => e.hits >= MIN_WINNERS_HIT)
     .sort((a, b) => b.hits - a.hits || (walletKey(a.chain, a.wallet) < walletKey(b.chain, b.wallet) ? -1 : 1));
 }
@@ -398,16 +411,30 @@ export function activityWindowEnd(winners: readonly WinnerToken[], now: Date): D
   return new Date(Math.min(now.getTime(), Math.max(...launches) + ACTIVITY_TAIL_DAYS * 86_400_000));
 }
 
-/** `wallets activity [--max N]`: the denominator for every wallet that hit enough winners. */
+/**
+ * Where one wallet's activity window ends: ACTIVITY_TAIL_DAYS after its own
+ * latest winner entry, so a wallet early in 2023 is judged on what it traded
+ * around 2023, not on the era of the newest winner. Rounded up to a UTC day so
+ * wallets ending the same day share one cached block lookup; never past now.
+ * Without a known entry time it falls back to the global window.
+ */
+export function walletWindowEnd(lastEntry: number, winners: readonly WinnerToken[], now: Date): Date {
+  if (!Number.isFinite(lastEntry)) return activityWindowEnd(winners, now);
+  const end = Math.ceil((lastEntry + ACTIVITY_TAIL_DAYS * 86_400_000) / 86_400_000) * 86_400_000;
+  return new Date(Math.min(now.getTime(), end));
+}
+
+/** `wallets activity [--max N] [--refresh]`: the denominator for every wallet that hit enough winners. */
 export async function walletsActivity(ctx: WalletsContext, flags: WalletsFlags): Promise<number> {
   const { app, store, print } = ctx;
   const now = ctx.now ?? new Date();
   const [winners, positions, existing] = await Promise.all([store.listWinners(), store.listWalletPositions(), store.listWalletActivity()]);
   const fresh = new Map<string, WalletActivity>();
-  for (const a of existing) {
+  // --refresh re-measures everything, e.g. after the window rule changed.
+  for (const a of flags.refresh ? [] : existing) {
     if (now.getTime() - Date.parse(a.measuredAt) < ACTIVITY_MAX_AGE_DAYS * 86_400_000) fresh.set(walletKey(a.chain, a.wallet), a);
   }
-  const wanted = candidateWallets(positions, new Set(winners.map((w) => w.tokenId))).filter((c) => !fresh.has(walletKey(c.chain, c.wallet)));
+  const wanted = candidateWallets(positions, new Map(winners.map((w) => [w.tokenId, w] as const))).filter((c) => !fresh.has(walletKey(c.chain, c.wallet)));
   // Known infrastructure (exchange, router, pool, burn) is excluded by rank anyway: no request for it.
   const candidates = wanted.filter((c) => infrastructureReason(c.wallet, c.chain) === undefined);
   if (wanted.length > candidates.length) print(`dropped ${wanted.length - candidates.length} known excluded wallet(s) before any request`);
@@ -416,7 +443,6 @@ export async function walletsActivity(ctx: WalletsContext, flags: WalletsFlags):
     print(`nothing to measure: no wallet with ${MIN_WINNERS_HIT}+ winners lacks a recent activity row`);
     return 0;
   }
-  const until = activityWindowEnd(winners, now);
   const skip = new SkipOnce(print);
   const rows: WalletActivity[] = [];
   let failed = 0;
@@ -469,7 +495,7 @@ export async function walletsActivity(ctx: WalletsContext, flags: WalletsFlags):
         ...(app.etherscanApiKey ? { etherscanApiKey: app.etherscanApiKey } : {}),
         ...(app.heliusApiKey ? { heliusApiKey: app.heliusApiKey } : {}),
         notes,
-        until,
+        until: walletWindowEnd(candidate.lastEntry, winners, now),
         windowDays: ACTIVITY_WINDOW_DAYS,
       });
     } catch (error) {
