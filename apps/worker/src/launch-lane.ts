@@ -46,7 +46,7 @@ import {
   nowIso,
 } from '@provenance/core';
 import type { PipelineDeps } from './deps';
-import { ROUTINE_SOURCE, type RoutineBatch, routineAction } from './routine';
+import { ROUTINE_SOURCE, type RoutineBatch, overflowToRoutine, routineAction } from './routine';
 
 /** Shared with the trending lane so both draw on one per-run ceiling. */
 export interface LlmBudget {
@@ -287,6 +287,9 @@ export async function runLaunchLane(launches: TokenSnapshot[], ctx: LaunchLaneCo
       let report: ProvenanceReport | undefined;
       const wantsResearch = anchored && app.launches.researchAnchored;
       let inlineResearch = wantsResearch && !ctx.budget.exhausted;
+      // True when routineAction left this token to the API; with the budget
+      // spent, `api-then-routine` queues it for the routine instead.
+      let leftToApi = false;
       // The routine costs no API budget, so a spent ceiling doesn't stop the dispatch.
       if (wantsResearch && ctx.routine && deps.loadRoutineReport && deps.routineToken) {
         const load = deps.loadRoutineReport(app.routine.reportsDir, snapshot, {
@@ -301,15 +304,24 @@ export async function runLaunchLane(launches: TokenSnapshot[], ctx: LaunchLaneCo
         }
         const action = routineAction(load, ctx.routine.dispatches.get(snapshot.tokenId), app.routine);
         // use/skip/wait: the routine already has this token, nothing to send or pay for.
-        inlineResearch = action === 'api' && !ctx.budget.exhausted;
+        leftToApi = action === 'api';
+        inlineResearch = leftToApi && !ctx.budget.exhausted;
         if (action === 'dispatch') {
           ctx.routine.toDispatch.push(deps.routineToken(snapshot, chain));
           tokenLog.info('deep research sent to the routine; keeping the fast verdict');
-        } else if (action === 'api') {
+        } else if (action === 'api' && app.routine.mode !== 'api-then-routine') {
           ctx.routine.stats.fellBack += 1;
           tokenLog.info('routine did not deliver; researching through the API');
         }
       }
+      // `api-then-routine`: what the API cannot research is queued for the routine.
+      const overflow = (reason: string) => {
+        const queued = overflowToRoutine(ctx.routine, app.routine, () => deps.routineToken?.(snapshot, chain));
+        if (queued) tokenLog.info('API cannot research it; sending deep research to the routine', { reason });
+      };
+      // Not for use/skip/wait: those already cover the token. Only a token
+      // routineAction handed to the API and the spent budget stopped.
+      if (leftToApi && !inlineResearch) overflow('budget');
       if (inlineResearch) {
         try {
           researcher ??= deps.createResearcher(app, log);
@@ -321,9 +333,11 @@ export async function runLaunchLane(launches: TokenSnapshot[], ctx: LaunchLaneCo
             tokenLog.warn('full research failed; keeping the fast verdict', { error: failed });
             llmFailed(ctx.budget, `research:${snapshot.tokenId}`, failed, ctx.sourceErrors, log);
             report = undefined;
+            overflow('failed');
           } else stats.researched += 1;
         } catch (error) {
           tokenLog.warn('full research failed; keeping the fast verdict', { error: errorMessage(error) });
+          overflow('researcher');
         }
       }
 

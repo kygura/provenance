@@ -2,10 +2,10 @@
  * The full run's cadence, decided from what the database already holds.
  *
  * The workflow fires every hour; `cli.ts cadence` answers "is this hour due?".
- * At today's volume the answer matches the old crons (06:00 and 18:00 UTC).
+ * At quiet volume the answer is every four hours (02, 06, 10, 14, 18, 22 UTC).
  * When the meme market heats up, measured over the trailing seven days, the
- * slots tighten to every four hours, then every hour. Nobody has to guess
- * when the next cycle starts.
+ * slots tighten to every two hours, then every hour. Nobody has to guess
+ * when the next cycle starts: hourly at most, four-hourly at the slowest.
  *
  * Three absolute signals, each compared with an elevated and a peak threshold:
  *   - trending tokens clearing the filters, mean per full run;
@@ -20,7 +20,7 @@ import type { CadenceLevel, RunRecord } from '@provenance/core';
 export const LEVELS: readonly CadenceLevel[] = ['base', 'elevated', 'peak'];
 
 /** Hours between slots, and slots are anchored on 06:00 UTC (the brief reads that run). */
-export const STEP_HOURS: Record<CadenceLevel, number> = { base: 12, elevated: 4, peak: 1 };
+export const STEP_HOURS: Record<CadenceLevel, number> = { base: 4, elevated: 2, peak: 1 };
 export const ANCHOR_HOUR_UTC = 6;
 
 export const THRESHOLDS = {
@@ -37,8 +37,11 @@ export const QUORUM = 2;
 export const WINDOW_DAYS = 7;
 /** A full run this recent means the slot already ran (a late cron or a manual dispatch). */
 export const DEDUPE_HOURS = 0.5;
-/** Enough rows for seven days at peak: 336 launch-lane runs plus 168 full ones. */
-export const RUN_HISTORY_LIMIT = 600;
+/**
+ * Enough rows for seven days at peak: 336 launch-lane runs plus 168 full
+ * ones, with room for the ingest and manual runs that share the table.
+ */
+export const RUN_HISTORY_LIMIT = 800;
 
 export interface CadenceSignals {
   trendingPerRun: number;
@@ -114,7 +117,7 @@ export function previousLevel(fullRuns: RunRecord[]): CadenceLevel {
   if (!last || !before) return 'base';
   const gap = (Date.parse(last.startedAt) - Date.parse(before.startedAt)) / HOUR_MS;
   if (gap <= 1.5) return 'peak';
-  if (gap <= 5) return 'elevated';
+  if (gap <= 3) return 'elevated';
   return 'base';
 }
 

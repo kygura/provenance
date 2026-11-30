@@ -1,0 +1,149 @@
+name: Research one token
+
+# On-demand research of a single token: a fresh DexScreener snapshot, chain
+# analysis, then research per the mode, saved as a `manual` run (not a full run:
+# the cadence gate, outcome labels and the brief ignore it). With a routine mode
+# the report arrives in research/reports/ and ingest.yml loads it. See
+# docs/research-routine.md ("Single-token research").
+on:
+  workflow_dispatch:
+    inputs:
+      token_id:
+        description: 'chain:address, e.g. solana:So11111111111111111111111111111111111111112'
+        type: string
+        required: true
+      research_mode:
+        description: 'default = the RESEARCH_MODE repo variable'
+        type: choice
+        default: default
+        options:
+          - default
+          - api
+          - api-then-routine
+          - routine
+          - routine-then-api
+      dry_run:
+        description: 'Research and save, but fire no routine and deliver no alerts'
+        type: boolean
+        default: false
+
+concurrency:
+  group: provenance-run
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+
+      - name: Cache Bun install
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Migrate database
+        run: bun run apps/worker/src/cli.ts migrate
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_AUTH_TOKEN: ${{ secrets.DATABASE_AUTH_TOKEN }}
+
+      - name: Restore chain-read cache
+        uses: actions/cache/restore@v4
+        with:
+          path: data/rpc-cache
+          key: rpc-cache-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: rpc-cache-
+
+      # The token id is free text from whoever dispatches. It reaches the shell
+      # as an env var, quoted into an array, never as `${{ }}` inside the
+      # script (see run-lane.yml); the CLI validates it before using it.
+      - name: Research
+        run: |
+          set -o pipefail
+          args=(research --token "$INPUT_TOKEN_ID")
+          if [ -n "$INPUT_RESEARCH_MODE" ] && [ "$INPUT_RESEARCH_MODE" != "default" ]; then
+            args+=(--research-mode "$INPUT_RESEARCH_MODE")
+          fi
+          [ "$INPUT_DRY_RUN" = "true" ] && args+=(--dry-run)
+          bun run apps/worker/src/cli.ts "${args[@]}" 2>&1 | tee research.log
+        env:
+          INPUT_TOKEN_ID: ${{ inputs.token_id }}
+          INPUT_RESEARCH_MODE: ${{ inputs.research_mode }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          # LLM providers
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          ANTHROPIC_WORKSPACE_ID: ${{ vars.ANTHROPIC_WORKSPACE_ID }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          MOONSHOT_API_KEY: ${{ secrets.MOONSHOT_API_KEY }}
+          DASHSCOPE_API_KEY: ${{ secrets.DASHSCOPE_API_KEY }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          OPENAI_COMPATIBLE_API_KEY: ${{ secrets.OPENAI_COMPATIBLE_API_KEY }}
+          OPENAI_COMPATIBLE_BASE_URL: ${{ secrets.OPENAI_COMPATIBLE_BASE_URL }}
+          # Models and spend
+          LLM_ANTHROPIC_FIRST: ${{ vars.LLM_ANTHROPIC_FIRST }}
+          LLM_MODEL: ${{ vars.LLM_MODEL }}
+          LLM_EXTRACT_MODEL: ${{ vars.LLM_EXTRACT_MODEL }}
+          LLM_SEARCH_MODEL: ${{ vars.LLM_SEARCH_MODEL }}
+          LLM_TRIAGE_MODEL: ${{ vars.LLM_TRIAGE_MODEL }}
+          LLM_PRICING: ${{ vars.LLM_PRICING }}
+          LLM_MAX_COST_USD_PER_DAY: ${{ vars.LLM_MAX_COST_USD_PER_DAY }}
+          LLM_MAX_WEB_SEARCHES: ${{ vars.LLM_MAX_WEB_SEARCHES }}
+          LLM_SEARCH_BACKEND: ${{ vars.LLM_SEARCH_BACKEND }}
+          # Research routine (docs/research-routine.md)
+          RESEARCH_MODE: ${{ vars.RESEARCH_MODE }}
+          ROUTINE_GRACE_HOURS: ${{ vars.ROUTINE_GRACE_HOURS }}
+          ROUTINE_TRIGGER_URL: ${{ secrets.ROUTINE_TRIGGER_URL }}
+          ROUTINE_TRIGGER_TOKEN: ${{ secrets.ROUTINE_TRIGGER_TOKEN }}
+          # Chain data (see run-lane.yml for why keyed URLs are secrets)
+          ETHERSCAN_API_KEY: ${{ secrets.ETHERSCAN_API_KEY }}
+          RPC_ETHEREUM: ${{ secrets.RPC_ETHEREUM || vars.RPC_ETHEREUM }}
+          RPC_SOLANA: ${{ secrets.RPC_SOLANA || vars.RPC_SOLANA }}
+          RPC_BASE: ${{ secrets.RPC_BASE || vars.RPC_BASE }}
+          RPC_PUBLIC_FALLBACK: ${{ vars.RPC_PUBLIC_FALLBACK }}
+          RPC_CACHE: ${{ vars.RPC_CACHE }}
+          RPC_CACHE_MAX_AGE_HOURS: ${{ vars.RPC_CACHE_MAX_AGE_HOURS }}
+          EXA_API_KEY: ${{ secrets.EXA_API_KEY }}
+          # Storage and alert delivery
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_AUTH_TOKEN: ${{ secrets.DATABASE_AUTH_TOKEN }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          ALERT_WEBHOOK_URL: ${{ secrets.ALERT_WEBHOOK_URL }}
+          ALERT_FILE_SINK: alerts.jsonl
+          REANALYSE_AFTER_HOURS: ${{ vars.REANALYSE_AFTER_HOURS }}
+          ALERT_SCORE_THRESHOLD: ${{ vars.ALERT_SCORE_THRESHOLD }}
+          LOG_LEVEL: ${{ vars.LOG_LEVEL }}
+
+      - name: Save chain-read cache
+        if: always() && hashFiles('data/rpc-cache/**') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: data/rpc-cache
+          key: rpc-cache-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Upload run artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: research-${{ github.run_id }}
+          path: |
+            research.log
+            alerts.jsonl
+          if-no-files-found: ignore
+          retention-days: 7

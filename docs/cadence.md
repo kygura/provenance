@@ -1,20 +1,20 @@
 # Full-run cadence
 
-The full run's cron in `provenance.yml` ticks every 4 hours on the slots below
-(02, 06, 10, 14, 18, 22 UTC), and the first step of each scheduled job asks
-`cli.ts cadence` whether this slot is due. The answer comes
-from the stored runs, so the cadence follows the meme market without anyone
-having to call when the next cycle starts. A skipped hour writes no run row
-and costs only the job's install step.
+The full run's cron in `provenance.yml` ticks every hour, and the first step of
+each scheduled job asks `cli.ts cadence` whether this hour is due. The answer
+comes from the stored runs, so the cadence follows the meme market without
+anyone having to call when the next cycle starts: hourly at most, every four
+hours at the slowest. A skipped hour writes no run row and costs only the job's
+install step.
 
 | Level | Slots (UTC) | Runs/day |
 |---|---|---|
-| `base` | 06:00, 18:00 | 2 (the old schedule) |
-| `elevated` | every 4 h from 06:00 (02, 06, 10, 14, 18, 22) | 6 |
+| `base` | every 4 h: 02, 06, 10, 14, 18, 22 | 6 |
+| `elevated` | every 2 h, on the even hours | 12 |
 | `peak` | every hour | 24 |
 
-Slots are anchored on 06:00, so the brief (`brief.yml`, 06:40 and 18:40)
-always has a fresh run to read.
+Slots are anchored on 06:00, which every level contains, so the brief
+(`brief.yml`, 06:40 and 18:40) always has a fresh run to read.
 
 ## The signals
 
@@ -31,7 +31,7 @@ All three come from `runs.stats_json` over the trailing seven days
 - **Hysteresis.** Moving up happens as soon as the quorum is met. Stepping
   down waits until the signals fall below 70% of the current level's
   thresholds. The current level comes from the gap between the last two full
-  runs (≤ 1.5 h peak, ≤ 5 h elevated), so no extra state is stored.
+  runs (≤ 1.5 h peak, ≤ 3 h elevated), so no extra state is stored.
 - Counts are divided by the whole week, so a new database reads low and stays
   at base until it has a week of history.
 
@@ -41,19 +41,19 @@ GitHub's `schedule` trigger is best-effort. In the week to 29 Oct 2026 the
 30-minute launch lane ran about 41 times instead of 336, and full runs landed
 hours off their slots, kept going only by the overdue rule below.
 `ops/cron-trigger` is a Cloudflare Worker that sends a `repository_dispatch`
-on time: `launches` every 30 minutes at :15 and :45, `full-run` every 4 hours on the
-elevated slots. A `full-run` tick
-asks the gate exactly like the schedule does. The GitHub crons stay as the
-fallback.
+on time: `launches` every 30 minutes at :15 and :45, `full-run` every hour. A
+`full-run` tick asks the gate exactly like the schedule does. The GitHub crons
+stay as the fallback. After changing the Worker's crons it has to be redeployed
+(`npx wrangler@4 deploy` in `ops/cron-trigger`); see its README.
 
 ## Timing rules
 
 - **Due:** the hour is one of the level's slots and no full run started in
   the last 30 minutes. The 30-minute check stops a late cron and a manual
   dispatch from both running the same slot.
-- **Overdue:** the last full run is more than one step plus an hour old (13 h
-  at base), for example because GitHub fired so late that the slot hour
-  passed. The gate then runs off-slot.
+- **Overdue:** the last full run is at least one step plus an hour old (5 h at
+  base, 3 h elevated, 2 h at peak), for example because GitHub fired so late
+  that the slot hour passed. The gate then runs off-slot.
 - **Failed runs count for timing.** A pipeline that keeps failing is retried
   at the next slot, not every hour.
 - **Database unreadable:** the gate falls back to the base slots.
@@ -63,7 +63,7 @@ fallback.
 
 | Variable | Default | Effect |
 |---|---|---|
-| `LLM_MAX_COST_USD_PER_DAY` | `0` (off) | Caps spend over the trailing 24 h across both lanes. Each run gets the smaller of this and `LLM_MAX_COST_USD_PER_RUN`. **Auto mode stays at base until this is set**, because at peak the per-run ceiling alone allows 24× the spend. |
+| `LLM_MAX_COST_USD_PER_DAY` | `0` (off) | Caps spend over the trailing 24 h across both lanes. Each run gets the smaller of this and `LLM_MAX_COST_USD_PER_RUN`. **Auto mode stays at base (every 4 h) until this is set**, because at peak the per-run ceiling alone allows 24× the spend, and at base 6×. With the routine set up (`RESEARCH_MODE` `api-then-routine`, the default) a spent daily ceiling no longer leaves tokens market-only: the rest of the day's research goes to the routine, so the ceiling bounds API spend and not coverage. |
 | `CADENCE_MODE` | `auto` | `base`, `elevated` or `peak` pins the level and ignores the signals and the interlock above. |
 
 The research reuse window (`REANALYSE_AFTER_HOURS`, 72 h) means most hourly
@@ -80,13 +80,13 @@ deltas therefore still compare across about half a day, not one hour.
 ## Actions minutes
 
 Each skipped tick still checks out, installs (cached) and runs the gate, and
-GitHub bills every job at least a minute. On a private repository hourly
-ticks cost about 700 minutes a month against the free 2,000, and a 15-minute
-launch lane about 2,900 more; together they used the whole allowance by the
-12th in November 2026. So `full-run` now ticks only on the 4-hour slots, which covers `base` and
-`elevated`. `peak` needs hourly ticks again (`provenance.yml` and
-`ops/cron-trigger`), and only becomes reachable once
-`LLM_MAX_COST_USD_PER_DAY` is set or `CADENCE_MODE=peak` is pinned. The launch
-lane runs every 30 minutes at :15 and :45, about 1,440 minutes a month, which
-leaves little room under 2,000 on a private repository. Public repositories
-aren't billed.
+GitHub bills every job at least a minute. The full-run tick is hourly so the
+adaptive levels can all be reached, which on a private repository is about 720
+minutes a month whatever the level (previously 4-hourly ticks, about 180), plus
+about 1,440 for the 30-minute launch lane: together over the free 2,000 once
+the gate runs, ingest and one-off research runs are added. Two ways to take the
+cost down: pin `CADENCE_MODE=base` and revert the Worker and `provenance.yml` to
+the 4-hour cron (`0 2,6,10,14,18,22 * * *`), or keep the repository public,
+where Actions minutes aren't billed. Running the GitHub cron alongside the Worker
+doubles the ticks but not the runs: a second tick inside 30 minutes of the first
+is skipped by the gate (still one billed minute).

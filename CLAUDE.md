@@ -52,13 +52,15 @@ Turso DB:
 
 | Workflow | Cron (UTC) | What it writes |
 |---|---|---|
-| `provenance.yml` | `0 2,6,10,14,18,22 * * *`, gated (`docs/cadence.md`): 06:00 and 18:00 at quiet volume, every 4 h or hourly when the meme market heats up | Full run: trending discovery → chain analysis → research → score → alerts. Rows in `runs`, `snapshots`, `chain_analysis`, `provenance`, `scores`, `alerts`. |
+| `provenance.yml` | `0 * * * *`, gated (`docs/cadence.md`): every 4 h (02, 06, 10, 14, 18, 22) at quiet volume, every 2 h or hourly when the meme market heats up | Full run: trending discovery → chain analysis → research → score → alerts. Rows in `runs`, `snapshots`, `chain_analysis`, `provenance`, `scores`, `alerts`. |
 | `launches.yml` | `15,45 * * * *` | Launch lane (`--lane launches`): new pools → market gate → chain gate → anchor check. Rows in `runs`, `watchlist`, `alerts`, sometimes `provenance`. No trending snapshots. |
 | `brief.yml` | `40 6,18 * * *` | The scheduled brief (`cli.ts brief`). Writes only `setups`. |
+| `ingest.yml` | on push to `main` touching `research/reports/**` | `cli.ts ingest`: research-routine report files into the DB, within minutes of the commit. Rows in `runs` (`lane: ingest`), `snapshots` (a copy of the token's latest, stamped at ingest time), `chain_analysis`, `provenance`, `scores`, `alerts`. Not a full run. |
+| `research.yml` | manual (`token_id`, optional `research_mode`) | `cli.ts research`: one token, researched now. Rows in `runs` (`lane: manual`), `snapshots`, `chain_analysis`, `provenance`, `scores`, `alerts`. Not a full run. |
 
 GitHub's crons are best-effort and run late or not at all under load.
 `ops/cron-trigger` (a Cloudflare Worker) sends `repository_dispatch` on time
-to both lanes; the crons stay as the fallback. Discovery covers every chain
+to both lanes (the full run's tick is hourly); the crons stay as the fallback. Discovery covers every chain
 the trending feeds return unless `PROVENANCE_CHAINS` is set, and the
 cross-network feeds are mostly Solana: set it (e.g.
 `solana,ethereum,base`) for Ethereum tokens to reach the trending lane.
@@ -70,7 +72,7 @@ slot after every smaller token on their chain, and past twice it ($60M)
 they are dropped at discovery as having already had their run. Age is not a filter; an old token nobody found yet
 can still carry a real meme.
 
-**Never run `cli.ts run`, `migrate` or `seed` here.** It would duplicate
+**Never run `cli.ts run`, `ingest`, `research`, `migrate` or `seed` here.** It would duplicate
 collection and could re-send Telegram/Discord/webhook alerts that Actions
 already delivered. This routine only reads.
 
@@ -178,6 +180,7 @@ WITH fr AS (
   SELECT id, started_at, status FROM runs r
   WHERE status IN ('ok','partial')
     AND EXISTS (SELECT 1 FROM snapshots s WHERE s.run_id = r.id)
+    AND coalesce(json_extract(r.stats_json,'$.lane'),'full') = 'full'
 ),
 cur AS (SELECT id, started_at, status FROM fr ORDER BY started_at DESC, id DESC LIMIT 1),
 prev AS (
@@ -190,6 +193,9 @@ UNION ALL
 SELECT 1 AS ord, id, started_at, status FROM prev
 ORDER BY ord;
 ```
+
+Only `lane: full` runs (or older rows with no lane) count: an `ingest`, `manual`
+or launch-lane run can hold snapshots too, and must not become `CUR`.
 
 The first row is `CUR`, the second `PREV`: the latest full run at least 11 h
 before `CUR`. When the cadence gate runs hourly, the run just before `CUR` is

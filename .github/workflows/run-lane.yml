@@ -32,6 +32,10 @@ on:
       chains:
         type: string
         default: ''
+      research_mode:
+        description: 'RESEARCH_MODE for this run; blank or "default" = the repo variable'
+        type: string
+        default: ''
       timeout_minutes:
         type: number
         default: 45
@@ -132,8 +136,10 @@ jobs:
           LLM_SEARCH_MODEL: ${{ vars.LLM_SEARCH_MODEL }}
           LLM_TRIAGE_MODEL: ${{ vars.LLM_TRIAGE_MODEL }}
           LLM_PRICING: ${{ vars.LLM_PRICING }}
-          # Research routine (docs/research-routine.md); unset = api mode.
-          RESEARCH_MODE: ${{ vars.RESEARCH_MODE }}
+          # Research routine (docs/research-routine.md). A dispatch's research_mode
+          # input wins over the repo variable; unset everywhere = api-then-routine
+          # once the trigger secrets exist, api without them.
+          RESEARCH_MODE: ${{ (inputs.research_mode && inputs.research_mode != 'default') && inputs.research_mode || vars.RESEARCH_MODE }}
           ROUTINE_GRACE_HOURS: ${{ vars.ROUTINE_GRACE_HOURS }}
           ROUTINE_TRIGGER_URL: ${{ secrets.ROUTINE_TRIGGER_URL }}
           ROUTINE_TRIGGER_TOKEN: ${{ secrets.ROUTINE_TRIGGER_TOKEN }}

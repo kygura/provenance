@@ -87,6 +87,8 @@ export interface PipelineDeps {
    * them treats RESEARCH_MODE as api.
    */
   loadRoutineReport?(dir: string, snapshot: TokenSnapshot, options: { maxAgeHours: number }): RoutineLoad;
+  /** `cli.ts ingest`: the same validation, on file text the caller already read. */
+  parseRoutineReport?(text: string, snapshot: TokenSnapshot, options: { maxAgeHours: number; now?: Date }): RoutineLoad;
   routineToken?(snapshot: TokenSnapshot, chain: ChainAnalysis | undefined): RoutineToken;
   routinePayloadText?(payload: RoutinePayload): { text: string; sent: string[]; dropped: string[] };
   fireRoutine?(config: RoutineConfig, text: string): Promise<FireResult>;
@@ -153,6 +155,7 @@ type ResearchModule = Pick<
   | 'createResearcher'
   | 'createAnchorChecker'
   | 'loadRoutineReport'
+  | 'parseRoutineReport'
   | 'routineToken'
   | 'routinePayloadText'
   | 'fireRoutine'
@@ -222,6 +225,7 @@ export async function loadRuntimeDeps(): Promise<PipelineDeps> {
     createAnchorChecker: research.createAnchorChecker,
     promptVersion: research.PROMPT_VERSION ?? 'unknown',
     loadRoutineReport: research.loadRoutineReport,
+    parseRoutineReport: research.parseRoutineReport,
     routineToken: research.routineToken,
     routinePayloadText: research.routinePayloadText,
     fireRoutine: research.fireRoutine,

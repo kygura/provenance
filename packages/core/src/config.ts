@@ -359,6 +359,11 @@ export interface ScoringConfig {
   generationBonus?: string;
 }
 
+export const ROUTINE_MODES = ['api-then-routine', 'api', 'routine', 'routine-then-api'] as const;
+export type RoutineMode = (typeof ROUTINE_MODES)[number];
+/** What an unset, blank or unrecognised RESEARCH_MODE means. */
+export const DEFAULT_ROUTINE_MODE: RoutineMode = 'api-then-routine';
+
 /**
  * Research through a Claude Code routine instead of API credits
  * (docs/research-routine.md). The full run sends the tokens it has no fresh
@@ -368,17 +373,20 @@ export interface ScoringConfig {
  */
 export interface RoutineConfig {
   /**
-   * The effective mode. RESEARCH_MODE unset means `routine-then-api`, but a
+   * The effective mode. RESEARCH_MODE unset means `api-then-routine`, but a
    * deploy without the trigger URL and token resolves to `api`, so it behaves
    * exactly as before the routine existed.
    * `api`: the existing API research, routine off.
+   * `api-then-routine` (the default): research inline on the API; the tokens
+   * the API cannot do (cost ceiling reached, provider refused, research call
+   * failed) go to the routine instead of scoring market-only.
    * `routine`: never pay for research; tokens without a file score market-only.
    * `routine-then-api`: API research only when the routine did not deliver:
    * its trigger failed, or `graceHours` passed with no file.
    */
-  mode: 'api' | 'routine' | 'routine-then-api';
+  mode: RoutineMode;
   /** What RESEARCH_MODE asked for, before the missing-trigger downgrade; the pipeline logs the gap. */
-  requestedMode?: 'api' | 'routine' | 'routine-then-api';
+  requestedMode?: RoutineMode;
   /** The routine's fire URL: https://api.anthropic.com/v1/claude_code/routines/<id>/fire */
   triggerUrl?: string;
   /** The routine's own bearer token (not an API key). */
@@ -429,17 +437,22 @@ function num(value: string | undefined, fallback: number): number {
   return Number.isFinite(parsed) ? parsed : fallback;
 }
 
-/**
- * RESEARCH_MODE as requested: only an explicit `api` (or `routine`) departs
- * from the default, so a typo lands on the default rather than silently on api.
- */
-function requestedRoutineMode(value: string | undefined): RoutineConfig['mode'] {
+/** A RESEARCH_MODE value, or undefined when it is not one of the four. Strict: the CLI flag uses it. */
+export function parseResearchMode(value: string | undefined): RoutineMode | undefined {
   const mode = value?.trim().toLowerCase();
-  return mode === 'api' || mode === 'routine' ? mode : 'routine-then-api';
+  return (ROUTINE_MODES as readonly string[]).includes(mode ?? '') ? (mode as RoutineMode) : undefined;
+}
+
+/**
+ * RESEARCH_MODE as requested: blank, unset or a typo lands on the default
+ * rather than silently on api.
+ */
+function requestedRoutineMode(value: string | undefined): RoutineMode {
+  return parseResearchMode(value) ?? DEFAULT_ROUTINE_MODE;
 }
 
 /** Routine modes need somewhere to send tokens; without the trigger the routine is off. */
-function routineMode(requested: RoutineConfig['mode'], hasTrigger: boolean): RoutineConfig['mode'] {
+export function effectiveRoutineMode(requested: RoutineMode, hasTrigger: boolean): RoutineMode {
   return hasTrigger ? requested : 'api';
 }
 
@@ -708,7 +721,7 @@ export function loadConfig(raw: Record<string, string | undefined> = process.env
       calibrationMinRows: num(env.CALIBRATION_MIN_ROWS, 200),
     },
     routine: {
-      mode: routineMode(requestedRoutineMode(env.RESEARCH_MODE), Boolean(env.ROUTINE_TRIGGER_URL && env.ROUTINE_TRIGGER_TOKEN)),
+      mode: effectiveRoutineMode(requestedRoutineMode(env.RESEARCH_MODE), Boolean(env.ROUTINE_TRIGGER_URL && env.ROUTINE_TRIGGER_TOKEN)),
       requestedMode: requestedRoutineMode(env.RESEARCH_MODE),
       triggerUrl: env.ROUTINE_TRIGGER_URL || undefined,
       triggerToken: env.ROUTINE_TRIGGER_TOKEN || undefined,

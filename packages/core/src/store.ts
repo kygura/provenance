@@ -16,6 +16,15 @@ export interface RunRecord {
   error?: string;
 }
 
+/**
+ * Which writer made a run. Only `full` counts for the cadence gate, the brief
+ * and outcome labelling; the others write rows (and a snapshot copy so the
+ * dashboard can open the dossier) without being a scan of the market:
+ * `launches` the launch lane, `ingest` routine reports loaded into the
+ * database (docs/research-routine.md), `manual` a single-token research.
+ */
+export type RunLane = 'full' | 'launches' | 'ingest' | 'manual';
+
 export interface RunStats {
   discovered: number;
   afterFilter: number;
@@ -26,7 +35,7 @@ export interface RunStats {
   sourceErrors: { source: string; error: string }[];
   durationMs?: number;
   /** Which lane wrote the run. Absent on runs from before it was recorded. */
-  lane?: 'full' | 'launches';
+  lane?: RunLane;
   /** Launch-lane counters. Absent on runs from before the lane existed. */
   launches?: LaunchStats;
   /** Crypto-social step. Absent on runs from before it existed. */
@@ -37,6 +46,23 @@ export interface RunStats {
   routine?: RoutineStats;
   /** Fuzzy near-miss triage (docs/fuzzy-filter.md). Absent when no token was a near-miss. */
   fuzzy?: FuzzyStats;
+  /** `cli.ts ingest`: what happened to the report files. Only on `ingest` runs. */
+  ingest?: IngestStats;
+}
+
+export interface IngestStats {
+  /** Report files looked at. */
+  files: number;
+  /** Saved: provenance, score and alerts written. */
+  ingested: string[];
+  /** Already in the database at or after the file's `generatedAt`. */
+  alreadyIngested: number;
+  /** Skip verdicts, and files older than the reuse window. */
+  skipped: number;
+  stale: number;
+  invalid: number;
+  /** The token has no stored snapshot, so there is nothing to score the report against. */
+  noSnapshot: number;
 }
 
 export interface FuzzyStats {
@@ -64,6 +90,11 @@ export interface RoutineStats {
   fellBack: number;
   /** Files present but rejected by the validator. */
   invalid: number;
+  /**
+   * Of `dispatched`, tokens the API could not research (cost ceiling reached,
+   * provider refused, or the research call failed), `api-then-routine` only.
+   */
+  overflow?: number;
   /** Tokens sent to the routine this run, and whether the trigger accepted them. */
   dispatched: string[];
   dispatchOk?: boolean;
@@ -219,6 +250,10 @@ export interface ProvenanceStore {
 
   /** Most recent report for a token, used to skip re-analysis inside the TTL. */
   latestProvenance(tokenId: string): Promise<ProvenanceReport | null>;
+  /** Most recent stored snapshot of a token, from any run. `ingest` scores a report against it. */
+  latestSnapshot(tokenId: string): Promise<TokenSnapshot | null>;
+  /** Most recent stored chain analysis of a token, from any run. */
+  latestChainAnalysis(tokenId: string): Promise<ChainAnalysis | null>;
   /** Score history for a token, oldest first. */
   scoreHistory(tokenId: string, limit?: number): Promise<ProvenanceScore[]>;
 

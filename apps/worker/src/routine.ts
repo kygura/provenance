@@ -13,7 +13,11 @@ export interface DispatchRecord {
   ok: boolean;
 }
 
-/** `use` the file · `skip`: the routine judged it not worth a report · `wait` for the file · `dispatch` it · `api` fallback. */
+/**
+ * `use` the file · `skip`: the routine judged it not worth a report · `wait`
+ * for the file · `dispatch` it · `api`: research inline (the fallback in
+ * `routine-then-api`, the first choice in `api-then-routine`).
+ */
 export type RoutineAction = 'use' | 'skip' | 'wait' | 'dispatch' | 'api';
 
 /**
@@ -58,8 +62,38 @@ export function routineAction(
   const pending =
     last && !(load.kind === 'stale' && Date.parse(last.at) <= Date.parse(load.generatedAt)) ? last : undefined;
   if (pending?.ok && hoursBetween(pending.at, now) < config.graceHours) return 'wait';
+  // The API is the first choice here: no file and nothing in flight means
+  // research it inline. If the API cannot (see `overflowToRoutine`) the token
+  // is sent to the routine instead of scoring market-only.
+  if (config.mode === 'api-then-routine') return 'api';
   // Sent before and nothing usable came back: the trigger failed, or the
   // grace window passed. Only then is the API worth paying for.
   if (pending && config.mode === 'routine-then-api') return 'api';
   return 'dispatch';
+}
+
+/** Why the API could not research a token that `routineAction` sent to it. */
+export type OverflowReason = 'budget' | 'researcher' | 'failed';
+
+/**
+ * `api-then-routine` only: the token the API could not research (the cost
+ * ceiling is spent, the provider refused or has no key, or this call failed)
+ * joins the run's dispatch list instead of scoring market-only. Returns true
+ * when it was queued. Other modes, and a run with no batch (routine off), do
+ * nothing, so `routine-then-api` and `routine` keep their semantics exactly.
+ * `token` is built lazily; a token already in the list is not added twice.
+ */
+export function overflowToRoutine(
+  batch: RoutineBatch | undefined,
+  config: Pick<RoutineConfig, 'mode'>,
+  token: () => RoutineToken | undefined,
+): boolean {
+  if (!batch || config.mode !== 'api-then-routine') return false;
+  const built = token();
+  if (!built) return false;
+  if (!batch.toDispatch.some((queued) => queued.tokenId === built.tokenId)) {
+    batch.toDispatch.push(built);
+    batch.stats.overflow = (batch.stats.overflow ?? 0) + 1;
+  }
+  return true;
 }

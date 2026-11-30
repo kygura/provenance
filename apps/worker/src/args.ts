@@ -3,7 +3,18 @@
  * either known to take a value or it is a boolean, and anything unrecognised is
  * a configuration error rather than a silently ignored typo.
  */
-import { type AppConfig, type Chain, normalizeChain } from '@provenance/core';
+import {
+  type AppConfig,
+  type Chain,
+  type RoutineConfig,
+  effectiveRoutineMode,
+  isTokenAddress,
+  normalizeChain,
+  parseResearchMode,
+  parseTokenId,
+  tokenId as makeTokenId,
+  ROUTINE_MODES,
+} from '@provenance/core';
 import { configuredModelSpecs, fallbackModelSpecs, missingCredentials, PROVIDER_KEY_ENV, resolvePricing } from '@provenance/research';
 
 export const COMMANDS = [
@@ -20,6 +31,8 @@ export const COMMANDS = [
   'cadence',
   'outcomes',
   'calibrate',
+  'ingest',
+  'research',
   'help',
   'version',
 ] as const;
@@ -31,7 +44,20 @@ export function isCommand(value: string): value is CommandName {
 }
 
 /** Flags that consume the following argument when not written as `--flag=value`. */
-export const VALUE_FLAGS = ['limit', 'chains', 'sources', 'run', 'format', 'status', 'verdict', 'lane'] as const;
+export const VALUE_FLAGS = [
+  'limit',
+  'chains',
+  'sources',
+  'run',
+  'format',
+  'status',
+  'verdict',
+  'lane',
+  'dir',
+  'since-hours',
+  'token',
+  'research-mode',
+] as const;
 
 export const BOOLEAN_FLAGS = [
   'dry-run',
@@ -140,6 +166,23 @@ export function flagNumber(
   return { value };
 }
 
+export interface TokenIdCheck {
+  tokenId?: string;
+  error?: string;
+}
+
+/** `chain:address`, the chain known and the address well-formed for it. EVM ids come back lowercased. */
+export function validateTokenId(raw: string | undefined): TokenIdCheck {
+  const value = raw?.trim() ?? '';
+  if (value === '') return { error: 'research needs --token chain:address (e.g. solana:So111…)' };
+  const { chain, address } = parseTokenId(value);
+  if (chain === 'unknown' || address === '') {
+    return { error: `--token must look like chain:address with a known chain, got "${value}"` };
+  }
+  if (!isTokenAddress(chain, address)) return { error: `"${address}" is not a valid ${chain} token address` };
+  return { tokenId: makeTokenId(chain, address) };
+}
+
 export interface AppliedArgs {
   app: AppConfig;
   errors: string[];
@@ -194,6 +237,26 @@ export function applyFlags(app: AppConfig, parsed: ParsedArgs): AppliedArgs {
     }
   }
 
+  // `--research-mode` beats RESEARCH_MODE. Asking for a routine mode with no
+  // trigger is an error, not a quiet downgrade to paid API research.
+  const researchMode = flagString(parsed.flags, 'research-mode');
+  if (researchMode !== undefined) {
+    const mode = parseResearchMode(researchMode);
+    if (!mode) errors.push(`--research-mode must be one of ${ROUTINE_MODES.join('|')}, got "${researchMode}"`);
+    else {
+      const hasTrigger = Boolean(app.routine.triggerUrl && app.routine.triggerToken);
+      if (mode !== 'api' && !hasTrigger) {
+        errors.push(`--research-mode ${mode} needs ROUTINE_TRIGGER_URL and ROUTINE_TRIGGER_TOKEN`);
+      }
+      const routine: RoutineConfig = { ...app.routine, requestedMode: mode, mode: effectiveRoutineMode(mode, hasTrigger) };
+      next.routine = routine;
+    }
+  }
+
+  const sinceHours = flagNumber(parsed.flags, 'since-hours');
+  if (sinceHours.error) errors.push(sinceHours.error);
+  else if (sinceHours.value !== undefined && sinceHours.value < 0) errors.push('--since-hours must be 0 or more');
+
   if (flagBool(parsed.flags, 'dry-run')) pipeline.dryRun = true;
   if (flagBool(parsed.flags, 'fixtures')) pipeline.useFixtures = true;
   if (flagBool(parsed.flags, 'verbose')) next.logLevel = 'debug';
@@ -226,8 +289,11 @@ export function validateEnv(command: CommandName, app: AppConfig, parsed: Parsed
   const errors: string[] = [];
   // Fixtures mode never reaches the API, so it needs no key even though the
   // research stage still runs.
+  // `research` pays for the API unless the mode is routine-only.
   const needsLlm =
-    (command === 'run' || command === 'analyze') && !llmDisabled(app, parsed) && !app.pipeline.useFixtures;
+    (command === 'run' || command === 'analyze' || (command === 'research' && app.routine.mode !== 'routine')) &&
+    !llmDisabled(app, parsed) &&
+    !app.pipeline.useFixtures;
 
   if (needsLlm) {
     for (const spec of missingCredentials(app)) {
@@ -294,6 +360,10 @@ export function validateEnv(command: CommandName, app: AppConfig, parsed: Parsed
         'No alert channel configured: set TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID, DISCORD_WEBHOOK_URL, ALERT_WEBHOOK_URL or ALERT_FILE_SINK.',
       );
     }
+  }
+  if (command === 'research') {
+    const check = validateTokenId(flagString(parsed.flags, 'token'));
+    if (check.error) errors.push(check.error);
   }
   if (command === 'analyze' && parsed.positionals.length === 0) {
     errors.push('analyze needs a token: `analyze <chain:address>` (e.g. solana:So111…).');

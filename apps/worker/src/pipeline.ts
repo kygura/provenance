@@ -50,7 +50,15 @@ import {
   sweepDormant,
 } from './launch-lane';
 import { OUTCOMES_SOURCE, collectOutcomes } from './outcomes';
-import { ROUTINE_SOURCE, type DispatchRecord, type RoutineBatch, emptyRoutineStats, lastDispatches, routineAction } from './routine';
+import {
+  ROUTINE_SOURCE,
+  type DispatchRecord,
+  type RoutineBatch,
+  emptyRoutineStats,
+  lastDispatches,
+  overflowToRoutine,
+  routineAction,
+} from './routine';
 import { collectSocial, emptySocialStats, isSocialSource, reconcileSocial } from './social';
 
 export interface RunOptions {
@@ -85,7 +93,7 @@ function errorMessage(error: unknown): string {
 }
 
 /** Remote channels stay silent in a dry run; local ones still show their work. */
-function selectSinks(sinks: AlertChannelSink[], dryRun: boolean): AlertChannelSink[] {
+export function selectSinks(sinks: AlertChannelSink[], dryRun: boolean): AlertChannelSink[] {
   return sinks.filter(
     (sink) => sink.enabled && (!dryRun || sink.channel === 'console' || sink.channel === 'file'),
   );
@@ -343,12 +351,19 @@ export async function runPipeline(
           } else if (action === 'dispatch') {
             toDispatch.push(resolved.routineToken!(snapshot, chain));
             tokenLog.info('sending to the routine; market-only score');
-          } else {
+          } else if (app.routine.mode !== 'api-then-routine') {
+            // The API is the first choice in api-then-routine, not a fallback.
             routineStats.fellBack += 1;
             tokenLog.info('routine did not deliver; researching through the API');
           }
           viaApi = action === 'api';
         }
+
+        // `api-then-routine`: what the API cannot do goes to the routine, not market-only.
+        const overflow = (reason: string) => {
+          const queued = overflowToRoutine(routineBatch, app.routine, () => resolved.routineToken?.(snapshot, chain));
+          if (queued) tokenLog.info('API cannot research it; sending to the routine', { reason });
+        };
 
         if (!viaApi) {
           // Settled above: reused, loaded from the routine, or left to it.
@@ -356,8 +371,10 @@ export async function runPipeline(
           tokenLog.debug('llm disabled; market-only score');
         } else if (budget.exhausted) {
           tokenLog.warn('llm budget exhausted; market-only score');
+          overflow('budget');
         } else if (researcherFailed) {
           tokenLog.debug('researcher unavailable; market-only score');
+          overflow('researcher');
         } else {
           const evidence = await resolved.collectEvidence(snapshot, researchCtx);
           if (!researcher) {
@@ -367,6 +384,7 @@ export async function runPipeline(
               researcherFailed = true;
               stats.sourceErrors.push({ source: 'research', error: errorMessage(error) });
               tokenLog.error('researcher unavailable', { error: errorMessage(error) });
+              overflow('researcher');
             }
           }
           if (researcher) {
@@ -383,6 +401,7 @@ export async function runPipeline(
             if (failed !== undefined) {
               tokenLog.warn('research failed; not saved', { error: failed });
               llmFailed(budget, `research:${snapshot.tokenId}`, failed, stats.sourceErrors, log);
+              overflow('failed');
             } else {
               await store.saveProvenance(id, report);
               provenance = report;

@@ -82,18 +82,19 @@ describe('level', () => {
   test('previous level comes from the spacing of the last two full runs', () => {
     expect(previousLevel([])).toBe('base');
     expect(previousLevel([full('a', 0, 1), full('b', 1, 1)])).toBe('peak');
-    expect(previousLevel([full('a', 0, 1), full('b', 4, 1)])).toBe('elevated');
+    expect(previousLevel([full('a', 0, 1), full('b', 2, 1)])).toBe('elevated');
+    expect(previousLevel([full('a', 0, 1), full('b', 4, 1)])).toBe('base');
     expect(previousLevel([full('a', 0, 1), full('b', 12, 1)])).toBe('base');
   });
 });
 
 describe('slots', () => {
-  test('base is 06 and 18 UTC, elevated every 4 h from 06, peak every hour', () => {
+  test('base is every 4 h from 06 (02, 06, ... 22 UTC), elevated every 2 h, peak every hour', () => {
     const at = (hour: number) => Date.parse(`2026-10-19T${String(hour).padStart(2, '0')}:00:00.000Z`);
     const hours = (level: 'base' | 'elevated' | 'peak') =>
       Array.from({ length: 24 }, (_, h) => h).filter((h) => inSlot(level, at(h)));
-    expect(hours('base')).toEqual([6, 18]);
-    expect(hours('elevated')).toEqual([2, 6, 10, 14, 18, 22]);
+    expect(hours('base')).toEqual([2, 6, 10, 14, 18, 22]);
+    expect(hours('elevated')).toEqual([0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22]);
     expect(hours('peak')).toHaveLength(24);
   });
 });
@@ -105,9 +106,12 @@ describe('decideCadence', () => {
     expect(decision.due).toBe(true);
   });
 
-  test('a quiet week skips a non-slot hour', () => {
-    const decision = decideCadence(week(4, 1, 1), { ...auto, nowMs: NOW + 3 * H });
+  test('a quiet week skips a non-slot hour and runs every 4 h slot', () => {
+    // 07:00 is no base slot, and the last full run (03:00) is under 5 h old.
+    const decision = decideCadence(week(4, 1, 1), { ...auto, nowMs: NOW + 1 * H });
     expect(decision.due).toBe(false);
+    // 10:00 is the next base slot.
+    expect(decideCadence(week(4, 1, 1), { ...auto, nowMs: NOW + 4 * H }).due).toBe(true);
   });
 
   test('a hot week goes to peak and every hour is due', () => {
@@ -119,7 +123,7 @@ describe('decideCadence', () => {
   });
 
   test('stays at base without a daily LLM ceiling, whatever the signals say', () => {
-    const decision = decideCadence(week(25, 20, 20), { ...auto, maxCostUsdPerDay: 0, nowMs: NOW + 3 * H });
+    const decision = decideCadence(week(25, 20, 20), { ...auto, maxCostUsdPerDay: 0, nowMs: NOW + 1 * H });
     expect(decision.measured).toBe('peak');
     expect(decision.level).toBe('base');
     expect(decision.due).toBe(false);
@@ -129,8 +133,8 @@ describe('decideCadence', () => {
   test('holds elevated while signals sit between 70% and 100% of its thresholds', () => {
     // Below elevated (10 trending, 6 alerts), above 70% of it (7, 4.2).
     const runs = week(8, 5, 0).filter((r) => r.id !== 'f0a');
-    // The last two full runs 4 h apart: the cadence was elevated.
-    runs.push(full('recent', 2, 8), full('recent-1', 6, 8));
+    // The last two full runs 2 h apart: the cadence was elevated.
+    runs.push(full('recent', 2, 8), full('recent-1', 4, 8));
     const decision = decideCadence(runs, { ...auto, nowMs: NOW + 4 * H });
     expect(decision.measured).toBe('base');
     expect(decision.previous).toBe('elevated');
@@ -150,12 +154,23 @@ describe('decideCadence', () => {
 
   test('an overdue run fires off-slot, but a failing pipeline is not retried hourly', () => {
     const at = NOW + 1 * H; // 07:00, not a base slot
-    // Last full run 13 h ago: the 06:00 cron never fired.
-    const missed = [full('f', 13, 4)];
+    // Last full run 6 h ago (a 5 h step plus the hour): the 06:00 cron never fired.
+    const missed = [full('f', 6, 4)];
     expect(decideCadence(missed, { ...auto, nowMs: at }).due).toBe(true);
-    // The 06:00 run fired and failed: wait for 18:00.
-    const failed = [full('f', 13, 4), run('failed', 1, { lane: 'full' }, 'failed')];
+    // The 06:00 run fired and failed: wait for the next slot.
+    const failed = [full('f', 6, 4), run('failed', 1, { lane: 'full' }, 'failed')];
     expect(decideCadence(failed, { ...auto, nowMs: at }).due).toBe(false);
+  });
+
+  test('ingest and manual runs are not full runs and never move the gate', () => {
+    const extra = [
+      run('ing', 0.2, { lane: 'ingest', alertsFired: 0 }),
+      run('man', 0.1, { lane: 'manual', afterFilter: 50, discovered: 50 }),
+    ];
+    const runs = [...week(4, 1, 1), ...extra];
+    expect(measureSignals(runs, NOW).fullRuns).toBe(14);
+    // Not seen as "a full run just ran": the 06:00 slot is still due.
+    expect(decideCadence(runs, auto).due).toBe(true);
   });
 
   test('an empty history is due', () => {

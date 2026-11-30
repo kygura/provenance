@@ -243,3 +243,39 @@ describe('colour', () => {
     expect(colorEnabled({ isTty: false, env: { FORCE_COLOR: '1' } })).toBe(true);
   });
 });
+
+describe('ingest and research flags', () => {
+  const trigger = { ROUTINE_TRIGGER_URL: 'https://example.test/fire', ROUTINE_TRIGGER_TOKEN: 't' };
+
+  test('value flags take their argument, and a missing one is an error', () => {
+    const parsed = parseArgs(['research', '--token', 'solana:abc', '--research-mode=api-then-routine']);
+    expect(parsed.command).toBe('research');
+    expect(parsed.flags).toEqual({ token: 'solana:abc', 'research-mode': 'api-then-routine' });
+    expect(parseArgs(['ingest', '--dir', 'x', '--since-hours', '6']).flags).toEqual({ dir: 'x', 'since-hours': '6' });
+    expect(parseArgs(['research', '--token']).errors).toEqual(['--token expects a value']);
+  });
+
+  test('--research-mode overrides the environment and the trigger check is an error, not a downgrade', () => {
+    const app = loadConfig({ ...trigger, RESEARCH_MODE: 'api' });
+    const applied = applyFlags(app, parseArgs(['research', '--research-mode', 'routine-then-api']));
+    expect(applied.errors).toEqual([]);
+    expect(applied.app.routine).toMatchObject({ mode: 'routine-then-api', requestedMode: 'routine-then-api' });
+    expect(app.routine.mode).toBe('api');
+
+    const bare = applyFlags(loadConfig({}), parseArgs(['research', '--research-mode', 'api-then-routine']));
+    expect(bare.errors[0]).toContain('ROUTINE_TRIGGER_URL');
+    expect(applyFlags(loadConfig({}), parseArgs(['research', '--research-mode', 'api'])).errors).toEqual([]);
+    expect(applyFlags(app, parseArgs(['research', '--research-mode', 'nope'])).errors[0]).toContain('must be one of');
+  });
+
+  test('research needs a valid --token, and the API key unless the mode is routine-only', () => {
+    const app = loadConfig({ ...trigger });
+    const missing = validateEnv('research', app, parseArgs(['research']));
+    expect(missing.some((e) => e.includes('--token'))).toBe(true);
+    const routineOnly = applyFlags(app, parseArgs(['research', '--research-mode', 'routine'])).app;
+    const parsed = parseArgs(['research', '--token', 'solana:So11111111111111111111111111111111111111112']);
+    expect(validateEnv('research', routineOnly, parsed).filter((e) => e.includes('API_KEY'))).toEqual([]);
+    expect(validateEnv('research', app, parsed).some((e) => e.includes('API_KEY'))).toBe(true);
+    expect(validateEnv('ingest', app, parseArgs(['ingest'])).filter((e) => e.includes('API_KEY'))).toEqual([]);
+  });
+});
