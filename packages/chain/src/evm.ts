@@ -42,7 +42,7 @@ import {
 } from './abi';
 import { readPrivilegedFunctions } from './bytecode';
 import { checkContractVerified, lookupFirstFunders } from './explorer';
-import { clusterFunding, fundingWindowBlocks, MAX_TRACED_BUYERS, selectEarlyBuyers } from './funding';
+import { clusterFunding, earlyBuyerShares, fundingWindowBlocks, MAX_EARLY_BUYERS, MAX_TRACED_BUYERS, selectEarlyBuyers } from './funding';
 import { evaluateFlags } from './flags';
 import { measureLp, type V3LpScope } from './lp';
 import { concentration } from './metrics';
@@ -430,6 +430,23 @@ export async function analyzeEvm(
     notes.push('Early buying not measured: the scan did not reach the start of trading.');
   }
 
+  // The same pool transfers the sniping read already holds, so this costs no
+  // RPC call. Kept on the analysis (not scored) so a later run can compare the
+  // early buyers with the tracked-wallet list.
+  const earlyBuyers = sniping
+    ? earlyBuyerShares(
+        selectEarlyBuyers({
+          transfers: poolTransfers,
+          pools: poolAddresses,
+          tradingStartBlock: sniping.tradingStartBlock,
+          windowBlocks: fundingWindowBlocks(seconds),
+          isExcluded,
+          max: MAX_EARLY_BUYERS,
+        }),
+        totalRaw,
+      )
+    : undefined;
+
   const funding = sniping
     ? await traceFunding({
         client,
@@ -464,6 +481,7 @@ export async function analyzeEvm(
     ...surface,
     ...(sniping ? { sniping } : {}),
     ...(funding ? { funding } : {}),
+    ...(earlyBuyers && earlyBuyers.length > 0 ? { earlyBuyers } : {}),
     topHolders: rows.slice(0, opts.topN),
     fetchedAt: nowIso(),
     durationMs: Date.now() - started,

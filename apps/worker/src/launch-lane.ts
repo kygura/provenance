@@ -47,6 +47,7 @@ import {
 } from '@provenance/core';
 import type { PipelineDeps } from './deps';
 import { ROUTINE_SOURCE, type RoutineBatch, overflowToRoutine, routineAction } from './routine';
+import { applySmartMoney, loadTrackedIndex } from './smart-money';
 
 /** Shared with the trending lane so both draw on one per-run ceiling. */
 export interface LlmBudget {
@@ -237,12 +238,14 @@ export async function runLaunchLane(launches: TokenSnapshot[], ctx: LaunchLaneCo
 
   let checker: AnchorChecker | undefined;
   let researcher: ProvenanceResearcher | undefined;
+  const tracked = await loadTrackedIndex(store, log);
   const alerts = await mapLimit(selected, ctx.concurrency, async (snapshot): Promise<Alert | null> => {
     const tokenLog = log.child(`launch:${snapshot.symbol || snapshot.tokenId}`);
     try {
       let chain: ChainAnalysis | undefined;
       try {
         chain = await deps.analyzeToken(snapshot, ctx.analyzerCtx);
+        applySmartMoney(chain, tracked, tokenLog);
       } catch (error) {
         tokenLog.warn('chain analysis failed', { error: errorMessage(error) });
       }

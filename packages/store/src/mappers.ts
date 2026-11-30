@@ -36,10 +36,14 @@ import type {
   AnchorConfidence,
   AnchorType,
   AnchorVerdict,
+  TrackedWallet,
+  WalletActivity,
+  WalletPosition,
   WatchEntry,
   WatchStatus,
+  WinnerToken,
 } from '@provenance/core';
-import { normalizeChain, parseTokenId, SETUP_STATUSES, SOCIAL_PLATFORMS, silentLogger } from '@provenance/core';
+import { normalizeChain, parseTokenId, SETUP_STATUSES, SOCIAL_PLATFORMS, silentLogger, walletKey } from '@provenance/core';
 
 /**
  * Row -> domain translation lives here, on its own, for two reasons: it is the
@@ -677,4 +681,83 @@ export function rowToCalibrationRow(row: SqlRow, logger: Logger = silentLogger):
     ...(cluster ? { narrativeCluster: cluster } : {}),
     survived: num(row.survived) === 1,
   };
+}
+
+
+// ---------------------------------------------------------------------------
+// wallet crossover
+// ---------------------------------------------------------------------------
+
+export function rowToWinner(row: SqlRow): WinnerToken {
+  const launchedAt = asText(row.launched_at);
+  const note = asText(row.note);
+  return {
+    tokenId: text(row.token_id),
+    chain: normalizeChain(text(row.chain)),
+    address: text(row.address),
+    symbol: text(row.symbol),
+    ...(launchedAt ? { launchedAt } : {}),
+    addedAt: text(row.added_at),
+    ...(note ? { note } : {}),
+  };
+}
+
+export function winnerRowArgs(w: WinnerToken): (string | null)[] {
+  return [w.tokenId, w.chain, w.address, w.symbol, w.launchedAt ?? null, w.addedAt, w.note ?? null];
+}
+
+export function rowToPosition(row: SqlRow): WalletPosition {
+  const firstBuyAt = asText(row.first_buy_at);
+  const minutes = asNumber(row.minutes_after_launch);
+  return {
+    wallet: text(row.wallet),
+    chain: normalizeChain(text(row.chain)),
+    tokenId: text(row.token_id),
+    role: text(row.role) === 'top-holder' ? 'top-holder' : 'early-buyer',
+    ...(firstBuyAt ? { firstBuyAt } : {}),
+    ...(minutes !== undefined ? { minutesAfterLaunch: minutes } : {}),
+    rank: asNumber(row.rank) ?? 0,
+  };
+}
+
+export function positionRowArgs(p: WalletPosition): (string | number | null)[] {
+  return [walletKey(p.chain, p.wallet), p.wallet, p.chain, p.tokenId, p.role, p.firstBuyAt ?? null, p.minutesAfterLaunch ?? null, p.rank];
+}
+
+export function rowToActivity(row: SqlRow): WalletActivity {
+  return {
+    wallet: text(row.wallet),
+    chain: normalizeChain(text(row.chain)),
+    tokensTraded: asNumber(row.tokens_traded) ?? 0,
+    windowDays: asNumber(row.window_days) ?? 0,
+    measuredAt: text(row.measured_at),
+    truncated: asNumber(row.truncated) === 1,
+  };
+}
+
+export function activityRowArgs(a: WalletActivity): (string | number)[] {
+  return [walletKey(a.chain, a.wallet), a.wallet, a.chain, a.tokensTraded, a.windowDays, a.truncated ? 1 : 0, a.measuredAt];
+}
+
+export function rowToTracked(row: SqlRow, logger: Logger = silentLogger): TrackedWallet {
+  const parsed = parseObject<Partial<TrackedWallet>>(row.data_json, 'tracked_wallets.data_json', {}, logger);
+  const status = text(row.status);
+  const tokensTraded = asNumber(row.tokens_traded);
+  const hitRate = asNumber(row.hit_rate);
+  return {
+    ...parsed,
+    wallet: text(row.wallet),
+    chain: normalizeChain(text(row.chain)),
+    status: status === 'tracked' || status === 'excluded' ? status : 'unverified',
+    score: asNumber(row.score) ?? 0,
+    winnersHit: asNumber(row.winners_hit) ?? 0,
+    ...(tokensTraded !== undefined ? { tokensTraded } : {}),
+    ...(hitRate !== undefined ? { hitRate } : {}),
+    tokens: Array.isArray(parsed.tokens) ? parsed.tokens.filter((t): t is string => typeof t === 'string') : [],
+    updatedAt: text(row.updated_at),
+  };
+}
+
+export function trackedRowArgs(w: TrackedWallet): (string | number | null)[] {
+  return [walletKey(w.chain, w.wallet), w.wallet, w.chain, w.status, w.score, w.winnersHit, w.tokensTraded ?? null, w.hitRate ?? null, JSON.stringify(w), w.updatedAt];
 }

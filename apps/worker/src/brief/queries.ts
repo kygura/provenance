@@ -217,6 +217,15 @@ export interface DossierRow {
   mintActive?: boolean;
   freezeActive?: boolean;
   flags: ChainFlag[];
+  /** Tracked wallets among the early buyers / top holders (docs/wallets.md). Evidence only. */
+  smartMoney?: SmartMoneyRead;
+}
+
+/** What the brief reads of `chain_analysis.smartMoney`. */
+export interface SmartMoneyRead {
+  checked: number;
+  matched: { wallet: string; role: string; winnersHit: number; score: number }[];
+  sharedFunder?: string;
 }
 
 export const SQL_B = `SELECT t.id AS token_id, t.chain, t.address, t.symbol, t.name, t.first_seen_at,
@@ -241,7 +250,8 @@ export const SQL_B = `SELECT t.id AS token_id, t.chain, t.address, t.symbol, t.n
        json_extract(ca.data_json,'$.lpLockedPct')        AS lp_locked_pct,
        json_extract(ca.data_json,'$.mintAuthorityActive')   AS mint_active,
        json_extract(ca.data_json,'$.freezeAuthorityActive') AS freeze_active,
-       json_extract(ca.data_json,'$.flags')              AS flags
+       json_extract(ca.data_json,'$.flags')              AS flags,
+       json_extract(ca.data_json,'$.smartMoney')         AS smart_money
 FROM snapshots sn
 JOIN tokens t ON t.id = sn.token_id
 LEFT JOIN scores sc         ON sc.run_id = sn.run_id AND sc.token_id = sn.token_id
@@ -330,7 +340,26 @@ export async function queryDossiers(db: SqlExecutor, curRunId: string, prevRunId
     mintActive: toBool(row.mint_active),
     freezeActive: toBool(row.freeze_active),
     flags: parseFlags(row.flags),
+    smartMoney: parseSmartMoney(row.smart_money),
   }));
+}
+
+/** Only a hit with at least one matched wallet is worth a line; anything else reads as none. */
+export function parseSmartMoney(value: Cell): SmartMoneyRead | undefined {
+  const parsed = parseJson<unknown>(value, undefined);
+  if (typeof parsed !== 'object' || parsed === null) return undefined;
+  const raw = parsed as { checked?: unknown; matched?: unknown; sharedFunder?: unknown };
+  if (!Array.isArray(raw.matched)) return undefined;
+  const matched = raw.matched
+    .map((m: unknown) => {
+      const entry = (typeof m === 'object' && m !== null ? m : {}) as Record<string, unknown>;
+      const wallet = toStr(entry.wallet as Cell);
+      return wallet ? { wallet, role: toStr(entry.role as Cell) ?? 'early-buyer', winnersHit: toNum(entry.winnersHit as Cell) ?? 0, score: toNum(entry.score as Cell) ?? 0 } : undefined;
+    })
+    .filter((m): m is SmartMoneyRead['matched'][number] => m !== undefined);
+  if (matched.length === 0) return undefined;
+  const sharedFunder = toStr(raw.sharedFunder as Cell);
+  return { checked: toNum(raw.checked as Cell) ?? matched.length, matched, ...(sharedFunder ? { sharedFunder } : {}) };
 }
 
 // ---------------------------------------------------------------------------

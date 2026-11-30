@@ -124,6 +124,20 @@ function confidenceWord(row: DossierRow): string {
   return c >= 0.7 ? 'base case' : c >= 0.4 ? 'we lean' : 'low-confidence';
 }
 
+/**
+ * One evidence line when tracked wallets (docs/wallets.md) sit among a token's
+ * early buyers or top holders. Attributed to the list, not stated as a finding;
+ * a shared funder reads as an insider cluster, never as independent agreement.
+ */
+export function smartMoneyLine(row: DossierRow): string | undefined {
+  const sm = row.smartMoney;
+  const top = sm?.matched[0];
+  if (!sm || !top) return undefined;
+  const early = sm.matched.every((m) => m.role === 'early-buyer');
+  const base = `Tracked wallets (per tracked-wallet list): ${sm.matched.length} ${early ? 'early' : 'early or top-holder'} (top: ${shortAddress(safe(top.wallet, 64))} hit ${top.winnersHit} winners)`;
+  return sm.sharedFunder ? `${base}; share a funder: insider-cluster read` : base;
+}
+
 function tokenLines(token: NotableToken, read: BriefTokenRead | undefined): string[] {
   const { row } = token;
   const head = `- ${safe(row.symbol, 16)} ${row.chain}:${shortAddress(row.address)} — ${changeText(token)}.`;
@@ -131,7 +145,13 @@ function tokenLines(token: NotableToken, read: BriefTokenRead | undefined): stri
   const evidence = read?.evidence || chainFact(row);
   const confidence = read?.confidence || confidenceWord(row);
   const breaks = read?.breaks_if || breaksIfText(row);
-  return [head, `  Why: ${why}. Evidence: ${evidence}.`, `  ${confidence}. Breaks if: ${breaks}. ${tokenLink(row)}`];
+  const smart = smartMoneyLine(row);
+  return [
+    head,
+    `  Why: ${why}. Evidence: ${evidence}.`,
+    ...(smart ? [`  ${smart}.`] : []),
+    `  ${confidence}. Breaks if: ${breaks}. ${tokenLink(row)}`,
+  ];
 }
 
 function watchLines(rows: readonly WatchRow[], dayAgo: string): string[] {

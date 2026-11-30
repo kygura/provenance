@@ -244,7 +244,8 @@ SELECT t.id AS token_id, t.chain, t.address, t.symbol, t.name, t.first_seen_at,
        json_extract(ca.data_json,'$.sniping.sameBlockBuyers') AS same_block_buyers,
        json_extract(ca.data_json,'$.sniping.stillHeldPct')   AS early_still_held_pct,
        json_extract(ca.data_json,'$.funding.clusteredPct')   AS funded_cluster_pct,
-       json_extract(ca.data_json,'$.funding.clusters[0].wallets') AS top_cluster_wallets
+       json_extract(ca.data_json,'$.funding.clusters[0].wallets') AS top_cluster_wallets,
+       json_extract(ca.data_json,'$.smartMoney')         AS smart_money
 FROM snapshots sn
 JOIN tokens t ON t.id = sn.token_id
 LEFT JOIN scores sc         ON sc.run_id = sn.run_id AND sc.token_id = sn.token_id
@@ -461,6 +462,14 @@ impostor, manufactured at B+), then by size of change.
    cabal caught by who funded the wallets rather than when they bought; it
    is null without `ETHERSCAN_API_KEY` or when the trace didn't run. `early_buy_pct` is null when the scan didn't reach the
    start of trading, which is normal for older trending tokens.
+   `smart_money` (JSON `{checked, matched[], sharedFunder?}`, null when the
+   tracked-wallet list was empty or nothing was checked) lists wallets from
+   the tracked-wallet list (`docs/wallets.md`) found among the early buyers
+   or top holders. It is supporting evidence only, not a verdict and not in
+   the score: attribute it ("per tracked-wallet list: 2 early, top wallet hit
+   3 winners"). When `sharedFunder` is set the matched wallets share a
+   funder, which means an insider cluster, not independent smart money;
+   say that instead. An empty `matched` is not worth a line.
 5. **Rivals**: if `rivals` is non-empty, name the main one and which side
    of the organic/staged split it sits on.
 6. **Invalidation**: a measurement, taken from the code's own thresholds

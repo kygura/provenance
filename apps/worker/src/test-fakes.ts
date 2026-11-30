@@ -29,6 +29,11 @@ import {
   type SocialSighting,
   type TokenDossier,
   type TokenSnapshot,
+  type TrackedStatus,
+  type TrackedWallet,
+  type WalletActivity,
+  type WalletPosition,
+  type WinnerToken,
   type WatchEntry,
   type WatchQuery,
   TRENDING_SOURCES,
@@ -159,6 +164,10 @@ export class FakeStore implements ProvenanceStore {
   /** What `outcomeCandidates` returns, minus anything already in `outcomes`. */
   candidates: OutcomeCandidate[] = [];
   readonly outcomes: OutcomeRecord[] = [];
+  winners: WinnerToken[] = [];
+  walletPositions: WalletPosition[] = [];
+  walletActivity: WalletActivity[] = [];
+  trackedWallets: TrackedWallet[] = [];
   calibration: CalibrationRow[] = [];
   closed = false;
   /** Set to make a specific method reject, for failure-isolation tests. */
@@ -370,6 +379,58 @@ export class FakeStore implements ProvenanceStore {
   async calibrationRows(): Promise<CalibrationRow[]> {
     this.guard('calibrationRows');
     return this.calibration;
+  }
+
+  async saveWinners(winners: WinnerToken[]): Promise<void> {
+    this.guard('saveWinners');
+    for (const w of winners) {
+      const i = this.winners.findIndex((x) => x.tokenId === w.tokenId);
+      if (i < 0) this.winners.push(w);
+      else this.winners[i] = { ...this.winners[i]!, ...w, addedAt: this.winners[i]!.addedAt, launchedAt: w.launchedAt ?? this.winners[i]!.launchedAt };
+    }
+  }
+
+  async listWinners(): Promise<WinnerToken[]> {
+    this.guard('listWinners');
+    return this.winners;
+  }
+
+  async saveWalletPositions(positions: WalletPosition[]): Promise<void> {
+    this.guard('saveWalletPositions');
+    this.walletPositions.push(...positions);
+  }
+
+  async listWalletPositions(query: { tokenId?: string; wallet?: string; chain?: string } = {}): Promise<WalletPosition[]> {
+    this.guard('listWalletPositions');
+    return this.walletPositions.filter(
+      (p) =>
+        (!query.tokenId || p.tokenId === query.tokenId) &&
+        (!query.wallet || p.wallet.toLowerCase() === query.wallet.toLowerCase()) &&
+        (!query.chain || p.chain === query.chain),
+    );
+  }
+
+  async saveWalletActivity(rows: WalletActivity[]): Promise<void> {
+    this.guard('saveWalletActivity');
+    for (const row of rows) {
+      this.walletActivity = this.walletActivity.filter((a) => !(a.chain === row.chain && a.wallet.toLowerCase() === row.wallet.toLowerCase()));
+      this.walletActivity.push(row);
+    }
+  }
+
+  async listWalletActivity(): Promise<WalletActivity[]> {
+    this.guard('listWalletActivity');
+    return this.walletActivity;
+  }
+
+  async replaceTrackedWallets(list: TrackedWallet[]): Promise<void> {
+    this.guard('replaceTrackedWallets');
+    this.trackedWallets = [...list];
+  }
+
+  async listTrackedWallets(query: { status?: TrackedStatus } = {}): Promise<TrackedWallet[]> {
+    this.guard('listTrackedWallets');
+    return this.trackedWallets.filter((w) => !query.status || w.status === query.status);
   }
 
   async close(): Promise<void> {

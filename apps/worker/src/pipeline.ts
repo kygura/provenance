@@ -39,6 +39,7 @@ import {
 } from '@provenance/core';
 import { type PipelineDeps, loadRuntimeDeps } from './deps';
 import type { RoutineToken } from '@provenance/research';
+import { applySmartMoney, loadTrackedIndex } from './smart-money';
 import {
   BUDGET_SOURCE,
   type LlmBudget,
@@ -299,6 +300,7 @@ export async function runPipeline(
     // ---- Stage 3-5: per-token treatment, bounded and budgeted ----------------
     let researcher: ProvenanceResearcher | undefined;
     let researcherFailed = false;
+    const tracked = await loadTrackedIndex(store, log);
     outcomes = await mapLimit(selected, concurrency, async (snapshot): Promise<TokenOutcome> => {
       const tokenLog = log.child(snapshot.symbol || snapshot.tokenId);
       try {
@@ -306,6 +308,7 @@ export async function runPipeline(
         try {
           // Contractually never throws, but a broken analyser must not be fatal.
           chain = await resolved.analyzeToken(snapshot, analyzerCtx);
+          applySmartMoney(chain, tracked, tokenLog);
           await store.saveChainAnalysis(id, chain);
         } catch (error) {
           tokenLog.warn('chain analysis failed', { error: errorMessage(error) });

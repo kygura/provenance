@@ -312,6 +312,63 @@ export const MIGRATIONS: Migration[] = [
       `CREATE INDEX IF NOT EXISTS idx_outcomes_token_scored ON outcomes (token_id, horizon_h, scored_at)`,
     ],
   },
+  {
+    version: 7,
+    name: 'wallets',
+    statements: [
+      // ---- wallet crossover (docs/wallets.md) ------------------------------------
+      // Evidence about wallets, written by the manual `wallets` command only. No
+      // foreign keys to `tokens`: a winner may never have trended in our window,
+      // and the ranking must survive a run being pruned. `wallet_key` is
+      // walletKey(chain, wallet): lowercase for EVM, exact case for Solana.
+      `CREATE TABLE IF NOT EXISTS winners (
+  token_id TEXT PRIMARY KEY,
+  chain TEXT NOT NULL,
+  address TEXT NOT NULL,
+  symbol TEXT NOT NULL,
+  launched_at TEXT,
+  added_at TEXT NOT NULL,
+  note TEXT
+)`,
+      `CREATE TABLE IF NOT EXISTS wallet_positions (
+  wallet_key TEXT NOT NULL,
+  wallet TEXT NOT NULL,
+  chain TEXT NOT NULL,
+  token_id TEXT NOT NULL,
+  role TEXT NOT NULL,
+  first_buy_at TEXT,
+  minutes_after_launch REAL,
+  rank INTEGER NOT NULL,
+  PRIMARY KEY (wallet_key, token_id, role)
+)`,
+      `CREATE INDEX IF NOT EXISTS idx_wallet_positions_token ON wallet_positions (token_id)`,
+      // The denominator of the hit rate: distinct tokens bought in the window.
+      `CREATE TABLE IF NOT EXISTS wallet_activity (
+  wallet_key TEXT PRIMARY KEY,
+  wallet TEXT NOT NULL,
+  chain TEXT NOT NULL,
+  tokens_traded INTEGER NOT NULL,
+  window_days INTEGER NOT NULL,
+  truncated INTEGER NOT NULL,
+  measured_at TEXT NOT NULL
+)`,
+      // The ranking itself, rebuilt wholesale by `wallets rank`. The pipeline
+      // reads status = 'tracked' once per run.
+      `CREATE TABLE IF NOT EXISTS tracked_wallets (
+  wallet_key TEXT PRIMARY KEY,
+  wallet TEXT NOT NULL,
+  chain TEXT NOT NULL,
+  status TEXT NOT NULL,
+  score REAL NOT NULL,
+  winners_hit INTEGER NOT NULL,
+  tokens_traded INTEGER,
+  hit_rate REAL,
+  data_json TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+)`,
+      `CREATE INDEX IF NOT EXISTS idx_tracked_wallets_status_score ON tracked_wallets (status, score DESC)`,
+    ],
+  },
 ];
 
 const BOOKKEEPING = `CREATE TABLE IF NOT EXISTS schema_migrations (

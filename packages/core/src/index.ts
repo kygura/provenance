@@ -11,3 +11,4 @@ export * from './store';
 export * from './log';
 export * from './util';
 export * from './contracts';
+export * from './wallets';

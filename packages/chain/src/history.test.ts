@@ -1,0 +1,407 @@
+import { describe, expect, test } from 'bun:test';
+import {
+  fetchEvmEarlyBuyers,
+  fetchEvmWalletActivity,
+  fetchSolanaEarlyBuyers,
+  fetchSolanaTopHolders,
+  fetchSolanaWalletActivity,
+  fetchWalletActivity,
+  solanaBuyer,
+  solanaMintsGained,
+  type HeliusTx,
+} from './history';
+import { MockRpcTransport } from './mock';
+
+const KEY = 'SECRETKEY123';
+const TOKEN = '0xaaaa000000000000000000000000000000000001';
+const POOL = '0xbbbb000000000000000000000000000000000002';
+const POOL2 = '0xbbbb000000000000000000000000000000000003';
+const ROUTER = '0x7a250d5630b4cf539739df2c5dacb4c659f2488d';
+
+function recorder(respond: (url: URL) => unknown | Promise<unknown>) {
+  const seen: URL[] = [];
+  const impl = (async (input: string | URL | Request) => {
+    const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+    seen.push(url);
+    const body = await respond(url);
+    if (body instanceof Response) return body;
+    return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
+  }) as typeof fetch;
+  return { impl, seen };
+}
+
+function tx(from: string, to: string, seconds: number) {
+  return { from, to, timeStamp: String(seconds), contractAddress: TOKEN };
+}
+
+const T0 = 1_700_000_000;
+
+describe('fetchEvmEarlyBuyers', () => {
+  test('buyers in first-buy order with minutes after launch; routers, burns and the token itself are skipped', async () => {
+    const f = recorder(() => ({
+      status: '1',
+      result: [
+        tx('0xdeployer', POOL, T0 - 600), // liquidity add: not a buy
+        tx(POOL, ROUTER, T0), // first trade, to a router: launch, but no position
+        tx(POOL, '0xAAA1', T0 + 30),
+        tx(POOL, '0xaaa1', T0 + 90), // repeat buyer: one position
+        tx(POOL2, '0xaaa2', T0 + 3600), // a second pool counts
+        tx(POOL, TOKEN, T0 + 3601), // tax collection
+        tx(POOL, '0x000000000000000000000000000000000000dead', T0 + 3602),
+        tx('0xaaa1', '0xaaa3', T0 + 4000), // wallet to wallet: not a buy
+      ],
+    }));
+    const notes: string[] = [];
+    const out = await fetchEvmEarlyBuyers({
+      chain: 'ethereum',
+      token: TOKEN.toUpperCase().replace('0X', '0x'),
+      pools: [POOL, POOL2.toUpperCase().replace('0X', '0x')],
+      etherscanApiKey: KEY,
+      notes,
+      fetchImpl: f.impl,
+      rateLimitMs: 0,
+    });
+    expect(out.launchedAt).toBe(new Date(T0 * 1000).toISOString());
+    expect(out.positions.map((p) => [p.wallet, p.rank, p.minutesAfterLaunch, p.role])).toEqual([
+      ['0xaaa1', 1, 0.5, 'early-buyer'],
+      ['0xaaa2', 2, 60, 'early-buyer'],
+    ]);
+    expect(out.positions[0]?.tokenId).toBe(`ethereum:${TOKEN}`);
+    expect(out.positions[0]?.firstBuyAt).toBe(new Date((T0 + 30) * 1000).toISOString());
+    expect(notes).toEqual([]);
+
+    const url = f.seen[0]!;
+    expect(url.searchParams.get('module')).toBe('account');
+    expect(url.searchParams.get('action')).toBe('tokentx');
+    expect(url.searchParams.get('contractaddress')).toBe(TOKEN);
+    expect(url.searchParams.get('sort')).toBe('asc');
+    expect(url.searchParams.get('offset')).toBe('1000');
+    expect(url.searchParams.get('chainid')).toBe('1');
+  });
+
+  test('follows pages until the limit and stops early on a short page', async () => {
+    const pageOf = (n: number, start: number) =>
+      Array.from({ length: n }, (_, i) => tx(POOL, `0x${(start + i).toString(16).padStart(40, '0')}`, T0 + start + i));
+    const f = recorder((url) => ({ status: '1', result: url.searchParams.get('page') === '1' ? pageOf(1000, 1) : pageOf(10, 5000) }));
+    const out = await fetchEvmEarlyBuyers({ chain: 'base', token: TOKEN, pools: [POOL], etherscanApiKey: KEY, notes: [], fetchImpl: f.impl, rateLimitMs: 0, limit: 5000 });
+    expect(out.positions).toHaveLength(1010);
+    expect(f.seen.map((u) => u.searchParams.get('page'))).toEqual(['1', '2']);
+
+    const capped = recorder(() => ({ status: '1', result: pageOf(1000, 1) }));
+    const few = await fetchEvmEarlyBuyers({ chain: 'ethereum', token: TOKEN, pools: [POOL], etherscanApiKey: KEY, notes: [], fetchImpl: capped.impl, rateLimitMs: 0, limit: 25 });
+    expect(few.positions).toHaveLength(25);
+    expect(capped.seen).toHaveLength(1);
+  });
+
+  test('no key, no pools, no buy: empty result with a reason, never a throw', async () => {
+    const notes: string[] = [];
+    expect((await fetchEvmEarlyBuyers({ chain: 'ethereum', token: TOKEN, pools: [POOL], etherscanApiKey: '', notes })).positions).toEqual([]);
+    expect((await fetchEvmEarlyBuyers({ chain: 'ethereum', token: TOKEN, pools: [], etherscanApiKey: KEY, notes })).positions).toEqual([]);
+    const f = recorder(() => ({ status: '1', result: [tx('0xdeployer', POOL, T0)] }));
+    const none = await fetchEvmEarlyBuyers({ chain: 'ethereum', token: TOKEN, pools: [POOL], etherscanApiKey: KEY, notes, fetchImpl: f.impl, rateLimitMs: 0 });
+    expect(none).toEqual({ positions: [] });
+    expect(notes.map((n) => n.split(':')[0])).toEqual(['early buyers not read', 'early buyers not read', 'no buy from a known pool found for 0xaaaa000000000000000000000000000000000001']);
+  });
+
+  test('an Etherscan error body and a thrown fetch both become notes, and neither carries the key', async () => {
+    const notes: string[] = [];
+    const refused = recorder(() => ({ status: '0', message: 'NOTOK', result: `Invalid API Key ${KEY}` }));
+    await fetchEvmEarlyBuyers({ chain: 'ethereum', token: TOKEN, pools: [POOL], etherscanApiKey: KEY, notes, fetchImpl: refused.impl, rateLimitMs: 0 });
+    const boom = (async () => {
+      throw new Error(`connect failed for https://api.etherscan.io/v2/api?apikey=${KEY}`);
+    }) as unknown as typeof fetch;
+    await fetchEvmEarlyBuyers({ chain: 'ethereum', token: TOKEN, pools: [POOL], etherscanApiKey: KEY, notes, fetchImpl: boom, rateLimitMs: 0 });
+    expect(notes.length).toBeGreaterThanOrEqual(2);
+    expect(notes.join('\n')).toContain('<redacted>');
+    expect(notes.join('\n')).not.toContain(KEY);
+  });
+});
+
+describe('base chain through Etherscan V2', () => {
+  test('early buyers and activity both use chainid 8453 and the base token id', async () => {
+    const f = recorder((url) =>
+      url.searchParams.get('action') === 'getblocknobytime'
+        ? { status: '1', result: '10' }
+        : url.searchParams.get('contractaddress')
+          ? { status: '1', result: [tx(POOL, '0xaaa1', T0)] }
+          : { status: '1', result: [{ to: '0xaaa1', contractAddress: TOKEN, from: POOL }] },
+    );
+    const early = await fetchEvmEarlyBuyers({ chain: 'base', token: TOKEN, pools: [POOL], etherscanApiKey: KEY, notes: [], fetchImpl: f.impl, rateLimitMs: 0 });
+    expect(early.positions[0]).toMatchObject({ chain: 'base', tokenId: `base:${TOKEN}` });
+    const activity = await fetchWalletActivity({ chain: 'base', wallet: '0xAAA1', etherscanApiKey: KEY, notes: [], fetchImpl: f.impl, rateLimitMs: 0 });
+    expect(activity).toMatchObject({ chain: 'base', tokensTraded: 1 });
+    expect(f.seen.every((u) => u.searchParams.get('chainid') === '8453')).toBe(true);
+  });
+});
+
+describe('fetchEvmWalletActivity', () => {
+  const WALLET = '0xCCCC000000000000000000000000000000000004';
+  const other = (n: number) => `0x${n.toString(16).padStart(40, '0')}`;
+
+  test('resolves the window to blocks, then counts distinct tokens received', async () => {
+    const f = recorder((url) => {
+      if (url.searchParams.get('action') === 'getblocknobytime') {
+        return { status: '1', message: 'OK', result: url.searchParams.get('closest') === 'after' ? '1000' : '2000' };
+      }
+      return {
+        status: '1',
+        result: [
+          { to: WALLET.toLowerCase(), contractAddress: other(1), from: other(9) },
+          { to: WALLET.toLowerCase(), contractAddress: other(1), from: other(9) }, // same token again
+          { to: WALLET.toLowerCase(), contractAddress: other(2), from: other(9) },
+          { to: other(8), contractAddress: other(3), from: WALLET.toLowerCase() }, // a send: not counted
+        ],
+      };
+    });
+    const until = new Date('2024-12-31T00:00:00Z');
+    const out = await fetchEvmWalletActivity({ chain: 'ethereum', wallet: WALLET, etherscanApiKey: KEY, notes: [], fetchImpl: f.impl, rateLimitMs: 0, until, windowDays: 100 });
+    expect(out).toMatchObject({ wallet: WALLET, chain: 'ethereum', tokensTraded: 2, windowDays: 100, truncated: false });
+    const [after, before, list] = f.seen;
+    const untilSeconds = until.getTime() / 1000;
+    expect(after?.searchParams.get('timestamp')).toBe(String(untilSeconds - 100 * 86_400));
+    expect(before?.searchParams.get('timestamp')).toBe(String(untilSeconds));
+    expect(list?.searchParams.get('startblock')).toBe('1000');
+    expect(list?.searchParams.get('endblock')).toBe('2000');
+    expect(list?.searchParams.get('address')).toBe(WALLET.toLowerCase());
+  });
+
+  test('hitting the page cap marks the count as a floor', async () => {
+    const full = Array.from({ length: 1000 }, (_, i) => ({ to: WALLET.toLowerCase(), contractAddress: other(i), from: '0x' + 'f'.repeat(40) }));
+    const f = recorder((url) => (url.searchParams.get('action') === 'getblocknobytime' ? { status: '1', result: '5' } : { status: '1', result: full }));
+    const out = await fetchEvmWalletActivity({ chain: 'ethereum', wallet: WALLET, etherscanApiKey: KEY, notes: [], fetchImpl: f.impl, rateLimitMs: 0, maxPages: 2 });
+    expect(out?.truncated).toBe(true);
+    expect(out?.tokensTraded).toBe(1000); // same 1000 tokens on both pages
+    expect(f.seen.filter((u) => u.searchParams.get('action') === 'tokentx')).toHaveLength(2);
+  });
+
+  test('a window that cannot be resolved, or no key, gives undefined and a note', async () => {
+    const notes: string[] = [];
+    const bad = recorder(() => ({ status: '0', message: 'NOTOK', result: 'Error! No closest block found' }));
+    expect(await fetchEvmWalletActivity({ chain: 'ethereum', wallet: WALLET, etherscanApiKey: KEY, notes, fetchImpl: bad.impl, rateLimitMs: 0 })).toBeUndefined();
+    expect(await fetchEvmWalletActivity({ chain: 'ethereum', wallet: WALLET, etherscanApiKey: '', notes })).toBeUndefined();
+    expect(notes.some((n) => n.includes('could not resolve the window'))).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------- Solana
+
+const MINT = 'MintMintMintMintMintMintMintMintMintMint1';
+
+function swap(payer: string, mint: string, pre: string | undefined, post: string, blockTime = 0, extra: Partial<HeliusTx> = {}): HeliusTx {
+  return {
+    blockTime,
+    transaction: { message: { accountKeys: [payer, 'other'] } },
+    meta: {
+      err: null,
+      preTokenBalances: pre === undefined ? [] : [{ mint, owner: payer, uiTokenAmount: { amount: pre } }],
+      postTokenBalances: [{ mint, owner: payer, uiTokenAmount: { amount: post } }],
+    },
+    ...extra,
+  };
+}
+
+describe('solana transaction readers', () => {
+  test('buyer is the fee payer whose own balance rose', () => {
+    expect(solanaBuyer(swap('w1', MINT, undefined, '500'), MINT)).toBe('w1');
+    expect(solanaBuyer(swap('w1', MINT, '500', '900'), MINT)).toBe('w1');
+    expect(solanaBuyer(swap('w1', MINT, '500', '100'), MINT)).toBeUndefined(); // a sell
+    expect(solanaBuyer(swap('w1', 'OTHERMINT', undefined, '500'), MINT)).toBeUndefined();
+    const failed = swap('w1', MINT, undefined, '500');
+    failed.meta!.err = { InstructionError: [0, 'Custom'] };
+    expect(solanaBuyer(failed, MINT)).toBeUndefined();
+    const notPayer = swap('w1', MINT, undefined, '500');
+    notPayer.meta!.postTokenBalances![0]!.owner = 'someone-else';
+    expect(solanaBuyer(notPayer, MINT)).toBeUndefined();
+  });
+
+  test('jsonParsed account keys are read too, and several token accounts of one owner are summed', () => {
+    const parsed = swap('w1', MINT, undefined, '500');
+    parsed.transaction = { message: { accountKeys: [{ pubkey: 'w1' }] } };
+    expect(solanaBuyer(parsed, MINT)).toBe('w1');
+    const split: HeliusTx = {
+      ...swap('w1', MINT, '300', '300'),
+      meta: {
+        err: null,
+        preTokenBalances: [{ mint: MINT, owner: 'w1', uiTokenAmount: { amount: '300' } }],
+        postTokenBalances: [
+          { mint: MINT, owner: 'w1', uiTokenAmount: { amount: '100' } },
+          { mint: MINT, owner: 'w1', uiTokenAmount: { amount: '250' } },
+        ],
+      },
+    };
+    expect(solanaBuyer(split, MINT)).toBe('w1'); // 350 > 300
+  });
+
+  test('mints gained are those whose balance rose for the wallet', () => {
+    const t: HeliusTx = {
+      meta: {
+        err: null,
+        preTokenBalances: [{ mint: 'A', owner: 'w', uiTokenAmount: { amount: '10' } }, { mint: 'B', owner: 'w', uiTokenAmount: { amount: '10' } }],
+        postTokenBalances: [
+          { mint: 'A', owner: 'w', uiTokenAmount: { amount: '5' } }, // sold down
+          { mint: 'B', owner: 'w', uiTokenAmount: { amount: '20' } },
+          { mint: 'C', owner: 'w', uiTokenAmount: { amount: '1' } },
+          { mint: 'D', owner: 'pool', uiTokenAmount: { amount: '99' } },
+        ],
+      },
+    };
+    expect(solanaMintsGained(t, 'w').sort()).toEqual(['B', 'C']);
+  });
+});
+
+function heliusTransport(pages: { data: HeliusTx[]; paginationToken?: string | null }[]) {
+  const seenParams: unknown[][] = [];
+  const transport = new MockRpcTransport({
+    handlers: {
+      getTransactionsForAddress: ({ call }) => {
+        seenParams.push([...call.params]);
+        const token = (call.params[1] as { paginationToken?: string }).paginationToken;
+        const index = token ? Number(token) : 0;
+        return { result: pages[index] ?? { data: [], paginationToken: null } };
+      },
+    },
+  });
+  return { transport, seenParams };
+}
+
+describe('fetchSolanaEarlyBuyers', () => {
+  test('reads pages with the documented request shape, ranks buyers, dates the launch', async () => {
+    const { transport, seenParams } = heliusTransport([
+      { data: [swap('dev', MINT, undefined, '900', T0), swap('w1', MINT, undefined, '50', T0 + 60)], paginationToken: '1' },
+      { data: [swap('w1', MINT, '50', '80', T0 + 90), swap('w2', MINT, undefined, '10', T0 + 600), swap('seller', MINT, '10', '0', T0 + 700)], paginationToken: null },
+    ]);
+    const notes: string[] = [];
+    const out = await fetchSolanaEarlyBuyers({ mint: MINT, heliusApiKey: KEY, transport, notes, rateLimitMs: 0 });
+    expect(out.launchedAt).toBe(new Date(T0 * 1000).toISOString());
+    expect(out.positions.map((p) => [p.wallet, p.rank, p.minutesAfterLaunch])).toEqual([
+      ['dev', 1, 0],
+      ['w1', 2, 1],
+      ['w2', 3, 10],
+    ]);
+    expect(notes).toEqual([]);
+
+    const [address, options] = seenParams[0] as [string, Record<string, unknown>];
+    expect(address).toBe(MINT);
+    expect(options).toMatchObject({ transactionDetails: 'full', sortOrder: 'asc', limit: 100, filters: { status: 'succeeded' }, maxSupportedTransactionVersion: 1 });
+    expect(options.paginationToken).toBeUndefined();
+    expect((seenParams[1] as [string, Record<string, unknown>])[1].paginationToken).toBe('1');
+    expect(transport.requests[0]?.endpoint).toBe(`https://mainnet.helius-rpc.com/?api-key=${KEY}`);
+  });
+
+  test('stops at the limit and at the page cap', async () => {
+    const many = Array.from({ length: 5 }, (_, i) => swap(`w${i}`, MINT, undefined, '1', T0 + i));
+    const { transport, seenParams } = heliusTransport([{ data: many, paginationToken: '1' }, { data: many, paginationToken: '2' }, { data: many, paginationToken: '3' }]);
+    const limited = await fetchSolanaEarlyBuyers({ mint: MINT, heliusApiKey: KEY, transport, notes: [], rateLimitMs: 0, limit: 3 });
+    expect(limited.positions).toHaveLength(3);
+    expect(seenParams).toHaveLength(1);
+    const { transport: t2, seenParams: p2 } = heliusTransport([{ data: [], paginationToken: '1' }, { data: [], paginationToken: '2' }, { data: [], paginationToken: '3' }]);
+    await fetchSolanaEarlyBuyers({ mint: MINT, heliusApiKey: KEY, transport: t2, notes: [], rateLimitMs: 0, maxPages: 2 });
+    expect(p2).toHaveLength(2);
+  });
+
+  test('a JSON-RPC refusal (plan, key) is a note without the key, and the result is empty', async () => {
+    const transport = new MockRpcTransport({
+      handlers: { getTransactionsForAddress: () => ({ error: { code: -32403, message: 'method not available on this plan' } }) },
+    });
+    const notes: string[] = [];
+    const out = await fetchSolanaEarlyBuyers({ mint: MINT, heliusApiKey: KEY, transport, notes, rateLimitMs: 0 });
+    expect(out.positions).toEqual([]);
+    expect(notes.join('\n')).toContain('getTransactionsForAddress failed');
+    expect(notes.join('\n')).toContain('method not available on this plan');
+    expect(notes.join('\n')).not.toContain(KEY);
+  });
+
+  test('a missing key and a malformed payload are notes, not throws', async () => {
+    const notes: string[] = [];
+    expect((await fetchSolanaEarlyBuyers({ mint: MINT, heliusApiKey: ' ', notes })).positions).toEqual([]);
+    const transport = new MockRpcTransport({ handlers: { getTransactionsForAddress: () => ({ result: { nope: true } }) } });
+    await fetchSolanaEarlyBuyers({ mint: MINT, heliusApiKey: KEY, transport, notes, rateLimitMs: 0 });
+    expect(notes[0]).toContain('HELIUS_API_KEY');
+    expect(notes[1]).toContain('unexpected payload');
+  });
+});
+
+describe('fetchSolanaWalletActivity', () => {
+  const buys = (mints: string[]) => mints.map((m, i) => swap('wal', m, undefined, '5', T0 + i));
+
+  test('counts distinct mints gained, within an anchored blockTime window', async () => {
+    const { transport, seenParams } = heliusTransport([{ data: [...buys(['A', 'B']), ...buys(['A']), swap('wal', 'C', '9', '1', T0)], paginationToken: null }]);
+    const until = new Date('2024-12-31T00:00:00Z');
+    const out = await fetchSolanaWalletActivity({ wallet: 'wal', heliusApiKey: KEY, transport, notes: [], rateLimitMs: 0, until, windowDays: 30 });
+    expect(out).toMatchObject({ wallet: 'wal', chain: 'solana', tokensTraded: 2, windowDays: 30, truncated: false });
+    const options = (seenParams[0] as [string, Record<string, unknown>])[1];
+    expect(options.filters).toEqual({
+      status: 'succeeded',
+      tokenAccounts: 'balanceChanged',
+      blockTime: { gte: until.getTime() / 1000 - 30 * 86_400, lte: until.getTime() / 1000 },
+    });
+    expect(options.limit).toBe(1000);
+  });
+
+  test('a token still pending after the page cap marks the count as a floor', async () => {
+    const { transport, seenParams } = heliusTransport([
+      { data: buys(['A']), paginationToken: '1' },
+      { data: buys(['B']), paginationToken: '2' },
+    ]);
+    const out = await fetchSolanaWalletActivity({ wallet: 'wal', heliusApiKey: KEY, transport, notes: [], rateLimitMs: 0, maxPages: 2 });
+    expect(out).toMatchObject({ tokensTraded: 2, truncated: true });
+    expect(seenParams).toHaveLength(2);
+  });
+
+  test('failure on the first page is undefined; the dispatcher routes by chain', async () => {
+    const transport = new MockRpcTransport({ handlers: { getTransactionsForAddress: () => ({ error: { code: -1, message: 'nope' } }) } });
+    const notes: string[] = [];
+    expect(await fetchSolanaWalletActivity({ wallet: 'wal', heliusApiKey: KEY, transport, notes, rateLimitMs: 0 })).toBeUndefined();
+    expect(await fetchWalletActivity({ chain: 'solana', wallet: 'wal', notes })).toBeUndefined(); // no key
+    expect(await fetchWalletActivity({ chain: 'sui', wallet: 'x', notes })).toBeUndefined();
+    expect(notes.some((n) => n.includes('no wallet-activity reader for sui'))).toBe(true);
+  });
+});
+
+describe('fetchSolanaTopHolders', () => {
+  test('owners are resolved and summed; pools, protocol authorities, exchanges and unresolved accounts are skipped', async () => {
+    const RAYDIUM_AUTHORITY = '5Q544fKrFoe6tsEbD7S8EmxGTJYAKtTVhAW5Q5pge4j1';
+    const BINANCE = '5tzFkiKscXHK5ZXCGbXZxdw7gTjjD1mBwuoFbhUvuAi9';
+    const accounts: [string, string | undefined, string][] = [
+      // [token account, owner, amount]
+      ['acct-pool', RAYDIUM_AUTHORITY, '9000'],
+      ['acct-whale-1', 'whale', '800'],
+      ['acct-whale-2', 'whale', '700'],
+      ['acct-cex', BINANCE, '1200'],
+      ['acct-pair', 'pair-vault-owner', '600'],
+      ['acct-mid', 'mid', '500'],
+      ['acct-lost', undefined, '400'],
+    ];
+    const transport = new MockRpcTransport({
+      handlers: {
+        getTokenLargestAccounts: () => ({ result: { value: accounts.map(([address, , amount]) => ({ address, amount })) } }),
+        getMultipleAccounts: ({ call }) => {
+          const asked = call.params[0] as string[];
+          return {
+            result: {
+              value: asked.map((a) => {
+                const owner = accounts.find(([address]) => address === a)?.[1];
+                return owner ? { data: { parsed: { info: { owner } } } } : null;
+              }),
+            },
+          };
+        },
+      },
+    });
+    const notes: string[] = [];
+    const out = await fetchSolanaTopHolders({ mint: MINT, rpcUrl: 'https://rpc.test/', transport, notes, rateLimitMs: 0, pools: ['pair-vault-owner'] });
+    expect(out.map((p) => [p.wallet, p.rank, p.role])).toEqual([
+      ['whale', 1, 'top-holder'],
+      ['mid', 2, 'top-holder'],
+    ]);
+    expect(out[0]?.tokenId).toBe(`solana:${MINT}`);
+    expect(out[0]?.minutesAfterLaunch).toBeUndefined();
+  });
+
+  test('an RPC failure is a note and an empty list', async () => {
+    const transport = new MockRpcTransport({ handlers: { getTokenLargestAccounts: () => ({ error: { code: -32005, message: 'too busy' } }) } });
+    const notes: string[] = [];
+    expect(await fetchSolanaTopHolders({ mint: MINT, rpcUrl: 'https://rpc.test/', transport, notes, rateLimitMs: 0 })).toEqual([]);
+    expect(notes[0]).toContain('getTokenLargestAccounts failed');
+  });
+});

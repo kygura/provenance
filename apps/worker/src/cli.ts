@@ -50,6 +50,16 @@ import {
   resolveScoringOverrides,
 } from '@provenance/alerts';
 import { RUN_HISTORY_LIMIT, decideCadence, inSlot } from './cadence';
+import { createPairFetcher } from './outcomes';
+import {
+  type WalletsFlags,
+  realHistory,
+  walletsActivity,
+  walletsBackfill,
+  walletsImport,
+  walletsRank,
+  walletsShow,
+} from './wallets';
 import {
   type ReportFormat,
   type Style,
@@ -96,6 +106,9 @@ commands:
   research --token chain:address
                            research one token now, per --research-mode (default: RESEARCH_MODE),
                            saved under a "manual" run; a routine report arrives through ingest
+  wallets <sub>            wallet crossover, manual and evidence-only (docs/wallets.md):
+                           import <file> | backfill [--token id] [--limit N] | activity [--max N]
+                           | rank | show [--top N] [--wallet addr]; each takes --dry-run
   help, version
 
 options:
@@ -114,6 +127,9 @@ options:
   --dir PATH               ingest: reports directory (default ROUTINE_REPORTS_DIR or research/reports)
   --since-hours N          ingest: skip files generated more than N hours ago
   --format table|json|markdown
+  --token <chain:address>  wallets backfill: just this winner
+  --max N, --top N         wallets activity: wallets measured; wallets show: rows printed
+  --wallet <address>       wallets show: one wallet and the winners it hit
   --json                   calibrate: print the report as JSON
   --verbose, -v            debug logging
   --no-color               disable ANSI colour (also honoured: NO_COLOR)
@@ -592,6 +608,54 @@ async function cmdCalibrate(app: AppConfig, parsed: ParsedArgs, deps: PipelineDe
   }
 }
 
+/** `wallets <sub>`: manual, evidence-only; see wallets.ts. Network reads are `createPairFetcher` and the chain history fetchers. */
+async function cmdWallets(app: AppConfig, parsed: ParsedArgs, logger: Logger, deps: PipelineDeps, style: Style): Promise<number> {
+  const [sub, file] = parsed.positionals;
+  const subs = ['import', 'backfill', 'activity', 'rank', 'show'];
+  if (!sub || !subs.includes(sub)) return fail(style, [`wallets needs one of: ${subs.join(', ')}`]);
+  const numbers: Partial<Record<'limit' | 'max' | 'top', number>> = {};
+  const errors: string[] = [];
+  for (const name of ['limit', 'max', 'top'] as const) {
+    const parsedNumber = flagNumber(parsed.flags, name);
+    if (parsedNumber.error) errors.push(parsedNumber.error);
+    else if (parsedNumber.value !== undefined) numbers[name] = Math.max(0, Math.trunc(parsedNumber.value));
+  }
+  if (errors.length > 0) return fail(style, errors);
+  const flags: WalletsFlags = {
+    ...numbers,
+    ...(flagString(parsed.flags, 'token') ? { token: flagString(parsed.flags, 'token') } : {}),
+    ...(flagString(parsed.flags, 'wallet') ? { wallet: flagString(parsed.flags, 'wallet') } : {}),
+  };
+  const store = deps.createStore(app);
+  try {
+    await store.migrate();
+    const ctx = {
+      app,
+      store,
+      print,
+      dryRun: flagBool(parsed.flags, 'dry-run'),
+      deps: {
+        fetchPairs: (deps.createPairFetcher ?? createPairFetcher)(app, logger),
+        history: realHistory,
+      },
+    };
+    switch (sub) {
+      case 'import':
+        return await walletsImport(ctx, file);
+      case 'backfill':
+        return await walletsBackfill(ctx, flags);
+      case 'activity':
+        return await walletsActivity(ctx, flags);
+      case 'rank':
+        return await walletsRank(ctx);
+      default:
+        return await walletsShow(ctx, flags);
+    }
+  } finally {
+    await store.close().catch(() => undefined);
+  }
+}
+
 /**
  * The hourly workflow's gate. Always exits 0 with an answer: a database that
  * cannot be read falls back to the base slots, which is the old schedule.
@@ -716,6 +780,8 @@ export async function main(
         return await cmdIngest(app, parsed, logger, deps, style);
       case 'research':
         return await cmdResearch(app, parsed, logger, deps, style);
+      case 'wallets':
+        return await cmdWallets(app, parsed, logger, deps, style);
       default:
         print(HELP);
         return EXIT_CONFIG;

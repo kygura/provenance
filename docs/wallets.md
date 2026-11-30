@@ -1,0 +1,132 @@
+# Wallet crossover ("smart money")
+
+Evidence, not a score input. `rules.ts` and `scoring.ts` do not read any of
+this: tracked-wallet matches are stored on the chain analysis
+(`chain_analysis.data_json` → `smartMoney`) and shown as one line in the brief.
+They stay out of the score until outcomes (`docs/calibration.md`) show that
+tokens with tracked-wallet entries survive more than tokens without.
+
+## What it measures
+
+A list of established memecoin winners (mainly 2024, `data/winners-2024.json`)
+is the ground truth. For each winner we read who bought it early and, on
+Solana, who holds it. A wallet that shows up in two or more winners is a
+candidate; the ranking decides whether it earned that or got lucky.
+
+Order of work: **Ethereum first, Base next, Solana optional.**
+
+### Why the ranking needs a denominator
+
+Only winners are listed, so every wallet on the list "picked winners" by
+construction. A wallet that bought 500 tokens and hit four of them is noise; a
+wallet that bought 20 and hit four is not. So each candidate gets a count of
+how many distinct tokens it bought in a window (`wallets activity`), and:
+
+    hitRate = winnersHit / (tokensTraded + HIT_RATE_PRIOR)      prior = 10
+    score   = Σ weight(winner) × earliness × hitRate × 10
+
+- **The prior** (10) is added to the denominator so 2 of 2 is a hit rate of
+  2/12, not 100%. It takes real volume of real hits to approach 1.
+- **Spray exclusion**: over `MAX_TOKENS_TRADED` (1500) tokens bought, the wallet
+  is `excluded` as `spray` whatever it hit. Routers, exchanges, pools,
+  bonding curves and burn addresses (`labels.ts`) are `excluded` with their
+  label.
+- **Earliness** is `1 / (1 + minutesAfterLaunch / 60)`: 1 at launch, 0.5 an
+  hour in. A top-holder position with no timing counts 0.5.
+- **Recency weight**: a winner counts `1 + 0.5 ** (ageDays / 180)`, so fresh
+  winners count up to 2 and established ones 1. A winner with no known launch
+  counts 1.
+- **Unverified**: a wallet with no activity row has no denominator, scores 0,
+  and is never matched against a live token.
+
+### The shared-funder rule
+
+A cabal that keeps launching winners looks like alpha: the same wallets are
+early to every one. When two or more *matched* wallets on a live token share a
+funder (from the funding trace, `chain_analysis.funding.clusters[].members`)
+the hit gets `sharedFunder` and the note "matched wallets share a funder: reads
+as an insider cluster, not independent smart money". The brief says "share a
+funder: insider-cluster read" rather than counting them as agreement.
+
+## CLI sequence
+
+All manual, all take `--dry-run` (compute and print, write nothing). None of
+them runs in a scheduled workflow.
+
+    bun run apps/worker/src/cli.ts wallets import data/winners-2024.json
+    bun run apps/worker/src/cli.ts wallets backfill [--token <id>] [--limit 200]
+    bun run apps/worker/src/cli.ts wallets activity [--max 300]
+    bun run apps/worker/src/cli.ts wallets rank
+    bun run apps/worker/src/cli.ts wallets show [--top 50] [--wallet <addr>]
+
+1. **import**: reads a JSON array of `{chain, address, symbol, launchedAt?,
+   note?}`. Each entry is checked against DexScreener and refused (printed,
+   skipped) when the address lists no pair or lists under a different symbol.
+   **The seed file's addresses were written from memory**; that check is the
+   safety net, so read the "skip" lines. Chains: `ethereum`, `base`, `solana`.
+2. **backfill**: for winners with no positions (or `--token`): early buyers
+   (Ethereum, Base: Etherscan token transfers out of the launch pools;
+   Solana: Helius transactions of the mint) and, on Solana, current top
+   holders. The first buy also fills in the winner's `launchedAt`.
+3. **activity**: for wallets in 2+ winners with no activity row (or one older
+   than 30 days), most winners first, up to `--max`. The window is one year
+   ending 30 days after the newest winner's launch, not "the last year":
+   selectiveness in the winners' era is what matters.
+4. **rank**: ranks everything stored and replaces the `tracked_wallets` table.
+5. **show**: prints the table, or one wallet and the winners it hit.
+
+Pipeline runs (`provenance.yml`, `launches.yml`) read the `tracked` wallets
+once per run and match them against each analysed token's early buyers and
+top holders. An empty list costs one query and changes nothing.
+
+## Keys
+
+| Key | Needed for | Without it |
+|---|---|---|
+| `ETHERSCAN_API_KEY` | Ethereum and Base: early buyers, activity | `ethereum skipped: ETHERSCAN_API_KEY not set` (one line per chain) |
+| `HELIUS_API_KEY` | Solana: early buyers, activity | `solana skipped: HELIUS_API_KEY not set`, one line; EVM carries on |
+
+Solana is optional. `getTransactionsForAddress` is a Helius-only method, not
+standard Solana RPC. The Helius docs meter it at about 10 credits per 100
+transactions returned (full mode, 10-credit minimum), and the free plan has
+1M credits a month. **Whether the free plan can call this method at all is
+unconfirmed**: the method page does not say. If it is refused, the backfill
+prints Helius's error as a note and writes nothing for that token.
+
+Etherscan V2 is rate limited (5 calls/s on the free tier; the fetchers wait
+220 ms between calls). Base is chain id 8453 on the same key.
+
+## Limitations
+
+- **Solana live matching uses top holders only.** The Solana analyser has no
+  early-buyer read, so `earlyBuyers` exists on EVM analyses only. EVM top
+  holders are not backfilled (a winner's holders today say little about who
+  was early).
+- **Launch pools must be known.** EVM early buyers are transfers out of the
+  pools DexScreener lists now. A token whose launch pool has since been
+  abandoned reads "no buy found" and gets nothing. Buys routed through an
+  unlabelled aggregator contract are credited to the contract, an undercount,
+  not a false match.
+- **Activity counts receipts.** On EVM every token the wallet received counts,
+  airdropped spam included, so airdrop-heavy wallets read as sprayers: the
+  error is toward exclusion. On Solana it counts mints whose balance rose.
+- **Page caps give floors.** When a fetch hits its page cap, `truncated` is
+  set and the count is a floor, which makes the hit rate optimistic, not
+  pessimistic. Spray detection still works when the floor itself exceeds 1500,
+  but a very active wallet whose capped count stays under 1500 can be ranked
+  as tracked. Raise `--max`/the page caps in `history.ts` if that shows up.
+- **Solana buyers are fee payers.** A relayed swap (someone else paying the
+  fee) is missed rather than misattributed, and a Pump.fun creator who buys in
+  the create transaction is rank 1 (the shared-funder rule is what catches a
+  deployer cabal).
+- **Funding clusters stop at hubs** (`docs/launch-lane.md`): wallets funded
+  through separate exchange withdrawals do not cluster, and the trace needs
+  `ETHERSCAN_API_KEY`.
+- **Evidence only.** A match is "per the tracked-wallet list", not a verdict.
+
+## Future work
+
+- **EVM without Etherscan.** If Etherscan rate limits bind, early buyers can
+  come from `eth_getLogs` over the launch block range on a public RPC (the
+  analyser already replays Transfer logs that way). It needs no key but a
+  block range per winner, which the first-pool lookup would have to supply.

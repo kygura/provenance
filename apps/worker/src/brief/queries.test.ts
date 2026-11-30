@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import type { Setup } from '@provenance/core';
+import { smartMoneyLine } from './render';
 import {
   queryAlerts24h,
   queryClusters,
@@ -44,7 +45,17 @@ async function seedTwoFullRunsAndLaunchLane(): Promise<void> {
     at: hoursAgo(2),
     metrics: { liquidityUsd: 120_000, marketCapUsd: 2_000_000, volume24hUsd: 900_000 },
     score: { total: 76, tier: 'A', components: { recycling: 90, memetic: 80 } },
-    chain: { top10Pct: 31.5, largestHolderPct: 6.2, mintAuthorityActive: false, flags: [{ code: 'lp-unlocked', severity: 'warn', detail: 'd' }] },
+    chain: {
+      top10Pct: 31.5,
+      largestHolderPct: 6.2,
+      mintAuthorityActive: false,
+      flags: [{ code: 'lp-unlocked', severity: 'warn', detail: 'd' }],
+      smartMoney: {
+        checked: 12,
+        matched: [{ wallet: '0xabc0000000000000000000000000000000000001', role: 'early-buyer', score: 2.5, winnersHit: 3, tokens: ['ethereum:0xa'] }],
+        sharedFunder: '0xfunder',
+      },
+    },
     report: { anchor: { verdict: 'anchored', type: 'historical-meme', subject: 'x', summary: 'dated 2013', confidence: 'high' } },
   });
   await seedToken(store, 'run_cur', { tokenId: Y, at: hoursAgo(2), score: { total: 88, tier: 'S' } });
@@ -120,8 +131,14 @@ describe('query B: dossiers with the previous score', () => {
     expect(x.anchorVerdict).toBe('anchored');
     expect(x.anchorSummary).toBe('dated 2013');
     expect(x.pairUrl).toContain('dexscreener.com');
+    expect(x.smartMoney).toEqual({
+      checked: 12,
+      matched: [{ wallet: '0xabc0000000000000000000000000000000000001', role: 'early-buyer', score: 2.5, winnersHit: 3 }],
+      sharedFunder: '0xfunder',
+    });
     const y = rows.find((row) => row.tokenId === Y)!;
     expect(y.prevScore).toBeUndefined();
+    expect(y.smartMoney).toBeUndefined();
   });
 
   test('no PREV (first full run) leaves prev fields empty', async () => {
@@ -296,3 +313,24 @@ function watch(tokenId: string, status: 'active' | 'expressed' | 'dormant' | 'di
     ...overrides,
   };
 }
+
+describe('smart-money brief line', () => {
+  const row = (smartMoney: Parameters<typeof smartMoneyLine>[0]['smartMoney']) => ({ smartMoney }) as Parameters<typeof smartMoneyLine>[0];
+  const hit = { wallet: '0xabc0000000000000000000000000000000000001', role: 'early-buyer', winnersHit: 3, score: 2 };
+
+  test('absent or empty reads as no line', () => {
+    expect(smartMoneyLine(row(undefined))).toBeUndefined();
+    expect(smartMoneyLine(row({ checked: 4, matched: [] }))).toBeUndefined();
+  });
+
+  test('names the list as the source and the best wallet', () => {
+    const line = smartMoneyLine(row({ checked: 4, matched: [hit, { ...hit, wallet: '0xdef' }] }));
+    expect(line).toBe('Tracked wallets (per tracked-wallet list): 2 early (top: 0xab…0001 hit 3 winners)');
+  });
+
+  test('a shared funder reads as an insider cluster, and a holder match is not called early', () => {
+    const line = smartMoneyLine(row({ checked: 4, matched: [{ ...hit, role: 'top-holder' }], sharedFunder: '0xf' }));
+    expect(line).toContain('early or top-holder');
+    expect(line).toEndWith('share a funder: insider-cluster read');
+  });
+});

@@ -20,33 +20,46 @@ import type {
   SocialSighting,
   TokenDossier,
   TokenSnapshot,
+  TrackedStatus,
+  TrackedWallet,
+  WalletActivity,
+  WalletPosition,
   WatchEntry,
   WatchQuery,
+  WinnerToken,
 } from '@provenance/core';
 import { createLogger, OPEN_SETUP_STATUSES, outcomeMaxLagHours, silentLogger } from '@provenance/core';
 import {
+  activityRowArgs,
   alertRowArgs,
   chainRowArgs,
   EMPTY_STATS,
   outcomeRowArgs,
+  positionRowArgs,
   provenanceRowArgs,
+  rowToActivity,
   rowToAlert,
   rowToCalibrationRow,
   rowToChainAnalysis,
   rowToOutcomeCandidate,
+  rowToPosition,
   rowToProvenance,
   rowToRun,
   rowToScore,
   rowToSetup,
   rowToSnapshot,
   rowToSocialFirstSeen,
+  rowToTracked,
   rowToWatch,
+  rowToWinner,
   scoreRowArgs,
   setupRowArgs,
   snapshotRowArgs,
   tokenRowArgs,
+  trackedRowArgs,
   text,
   watchRowArgs,
+  winnerRowArgs,
   type SqlRow,
 } from './mappers';
 import { applyLocalPragmas, isRemoteUrl, migrate } from './migrate';
@@ -884,6 +897,114 @@ export class LibsqlStore implements ProvenanceStore {
       args: [Math.trunc(horizonHours), outcomeMaxLagHours(horizonHours)],
     });
     return rows.map((row) => rowToCalibrationRow(row as SqlRow, this.logger));
+  }
+
+  // -------------------------------------------------------------------------
+  // wallet crossover (docs/wallets.md)
+  // -------------------------------------------------------------------------
+
+  /** Keeps `added_at` and an already-known `launched_at`/`note`: a re-import must not erase the backfill. */
+  async saveWinners(winners: WinnerToken[]): Promise<void> {
+    await this.write(
+      winners.map((winner) => ({
+        sql: `INSERT INTO winners (token_id, chain, address, symbol, launched_at, added_at, note)
+              VALUES (?, ?, ?, ?, ?, ?, ?)
+              ON CONFLICT(token_id) DO UPDATE SET
+                symbol = excluded.symbol,
+                launched_at = coalesce(excluded.launched_at, winners.launched_at),
+                note = coalesce(excluded.note, winners.note)`,
+        args: winnerRowArgs(winner),
+      })),
+    );
+  }
+
+  async listWinners(): Promise<WinnerToken[]> {
+    const rows = await this.all('SELECT * FROM winners ORDER BY added_at ASC, token_id ASC');
+    return rows.map((row) => rowToWinner(row as SqlRow));
+  }
+
+  async saveWalletPositions(positions: WalletPosition[]): Promise<void> {
+    for (let i = 0; i < positions.length; i += ID_CHUNK) {
+      await this.write(
+        positions.slice(i, i + ID_CHUNK).map((position) => ({
+          sql: `INSERT INTO wallet_positions (wallet_key, wallet, chain, token_id, role, first_buy_at, minutes_after_launch, rank)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(wallet_key, token_id, role) DO UPDATE SET
+                  first_buy_at = excluded.first_buy_at,
+                  minutes_after_launch = excluded.minutes_after_launch,
+                  rank = excluded.rank`,
+          args: positionRowArgs(position),
+        })),
+      );
+    }
+  }
+
+  async listWalletPositions(query: { tokenId?: string; wallet?: string; chain?: string } = {}): Promise<WalletPosition[]> {
+    const where: string[] = [];
+    const args: string[] = [];
+    if (query.tokenId) {
+      where.push('token_id = ?');
+      args.push(query.tokenId);
+    }
+    if (query.wallet) {
+      // wallet_key is case-folded for EVM only; match either spelling of the address.
+      where.push('(wallet = ? OR lower(wallet) = lower(?))');
+      args.push(query.wallet, query.wallet);
+    }
+    if (query.chain) {
+      where.push('chain = ?');
+      args.push(query.chain);
+    }
+    const rows = await this.all({
+      sql: `SELECT * FROM wallet_positions ${where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''}
+            ORDER BY token_id ASC, role ASC, rank ASC`,
+      args,
+    });
+    return rows.map((row) => rowToPosition(row as SqlRow));
+  }
+
+  async saveWalletActivity(rows: WalletActivity[]): Promise<void> {
+    await this.write(
+      rows.map((row) => ({
+        sql: `INSERT INTO wallet_activity (wallet_key, wallet, chain, tokens_traded, window_days, truncated, measured_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?)
+              ON CONFLICT(wallet_key) DO UPDATE SET
+                tokens_traded = excluded.tokens_traded,
+                window_days = excluded.window_days,
+                truncated = excluded.truncated,
+                measured_at = excluded.measured_at`,
+        args: activityRowArgs(row),
+      })),
+    );
+  }
+
+  async listWalletActivity(): Promise<WalletActivity[]> {
+    const rows = await this.all('SELECT * FROM wallet_activity ORDER BY wallet_key ASC');
+    return rows.map((row) => rowToActivity(row as SqlRow));
+  }
+
+  async replaceTrackedWallets(list: TrackedWallet[]): Promise<void> {
+    await this.ready();
+    const stmts: InStatement[] = [
+      { sql: 'DELETE FROM tracked_wallets', args: [] },
+      ...list.map((wallet) => ({
+        sql: `INSERT OR REPLACE INTO tracked_wallets (wallet_key, wallet, chain, status, score, winners_hit,
+                tokens_traded, hit_rate, data_json, updated_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        args: trackedRowArgs(wallet),
+      })),
+    ];
+    // Always a batch, even when the list is empty: the delete must not stand alone mid-way.
+    await this.withRetry(() => this.client.batch(stmts, 'write'));
+  }
+
+  async listTrackedWallets(query: { status?: TrackedStatus } = {}): Promise<TrackedWallet[]> {
+    const rows = await this.all({
+      sql: `SELECT * FROM tracked_wallets ${query.status ? 'WHERE status = ?' : ''}
+            ORDER BY score DESC, winners_hit DESC, wallet_key ASC`,
+      args: query.status ? [query.status] : [],
+    });
+    return rows.map((row) => rowToTracked(row as SqlRow, this.logger));
   }
 
   // -------------------------------------------------------------------------
