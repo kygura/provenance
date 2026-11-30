@@ -160,7 +160,63 @@ export function ResearchButton({ tokenId, compact = false }: { tokenId: string; 
   );
 }
 
-type SettingName = 'CADENCE_MODE' | 'RESEARCH_MODE';
+type SettingName =
+  | 'CADENCE_MODE'
+  | 'RESEARCH_MODE'
+  | 'MIN_LIQUIDITY_USD'
+  | 'MAX_MARKET_CAP_USD'
+  | 'PROVENANCE_CHAINS';
+
+/**
+ * Scannable chains, matching CHAINS in packages/core/src/chains.ts without `unknown`. Kept local
+ * because core's index pulls node:crypto and cannot be bundled for the browser; the server
+ * validates every saved value against core.
+ */
+const CHAIN_OPTIONS = [
+  'solana',
+  'ethereum',
+  'base',
+  'bsc',
+  'arbitrum',
+  'polygon',
+  'avalanche',
+  'sui',
+  'ton',
+  'blast',
+  'hyperliquid',
+] as const;
+
+const NUMBER_FIELDS: {
+  name: 'MIN_LIQUIDITY_USD' | 'MAX_MARKET_CAP_USD';
+  label: string;
+  min: number;
+  max: number;
+  hint: string;
+}[] = [
+  {
+    name: 'MIN_LIQUIDITY_USD',
+    label: 'Min liquidity',
+    min: 1_000,
+    max: 10_000_000,
+    hint: 'Pools below this liquidity are dropped from the trending filter (default $25,000).',
+  },
+  {
+    name: 'MAX_MARKET_CAP_USD',
+    label: 'Mcap ceiling',
+    min: 100_000,
+    max: 10_000_000_000,
+    hint: 'Soft ceiling on the larger of market cap and FDV (default $30,000,000). Tokens above it are deprioritised behind every smaller token; above 2x they are dropped. Fuzzy tolerance extends the cutoff for near-misses.',
+  },
+];
+
+function fmtUsd(raw: string | number): string {
+  const n = Number(raw);
+  return Number.isFinite(n) ? `$${n.toLocaleString('en-US')}` : String(raw);
+}
+
+function chainsOf(value: string | undefined | null): string[] {
+  return value ? value.split(',').filter(Boolean) : [];
+}
 
 interface SettingState {
   value: string | null;
@@ -287,6 +343,166 @@ function SettingRow({
   );
 }
 
+/** Shared Save handling for the non-enum rows. */
+function useSave(name: SettingName, token: string, onSaved: () => void) {
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState<{ ok: boolean; text: string } | undefined>();
+  const save = async (value: string, done: () => void) => {
+    setBusy(true);
+    setNote(undefined);
+    const r = await settingsRequest(token, { name, value });
+    setBusy(false);
+    if (r.ok) {
+      setNote({ ok: true, text: 'Saved. Applies from the next run.' });
+      done();
+      onSaved();
+    } else {
+      setNote({ ok: false, text: r.message });
+    }
+  };
+  return { busy, note, save, clearNote: () => setNote(undefined) };
+}
+
+function NoteText({ note }: { note?: { ok: boolean; text: string } }) {
+  if (!note) return null;
+  return (
+    <span role="status" className={`text-[11px] ${note.ok ? 'text-ink-2' : 'text-critical'}`}>
+      {note.text}
+    </span>
+  );
+}
+
+function NumberRow({
+  field,
+  state,
+  token,
+  onSaved,
+}: {
+  field: (typeof NUMBER_FIELDS)[number];
+  state?: SettingState;
+  token: string;
+  onSaved: () => void;
+}) {
+  const [draft, setDraft] = useState<string | undefined>();
+  const { busy, note, save, clearNote } = useSave(field.name, token, onSaved);
+  const text = draft ?? state?.effective ?? '';
+  const n = /^\d+$/.test(text.trim()) ? Number(text.trim()) : NaN;
+  const valid = Number.isInteger(n) && n >= field.min && n <= field.max;
+  const dirty = state !== undefined && text.trim() !== state.effective;
+
+  return (
+    <div className="flex flex-col gap-1">
+      <div className="flex flex-wrap items-center gap-2">
+        <label htmlFor={field.name} className="w-16 text-[11px] text-ink-muted">
+          {field.label}
+        </label>
+        <input
+          id={field.name}
+          type="number"
+          inputMode="numeric"
+          min={field.min}
+          max={field.max}
+          step={1}
+          value={text}
+          disabled={busy || !state}
+          onChange={(e) => {
+            setDraft(e.target.value);
+            clearNote();
+          }}
+          aria-invalid={!valid}
+          className="num w-32 rounded-[3px] border border-hair bg-plane px-1.5 py-1 text-[11px] text-ink"
+        />
+        <span className="num text-[11px] text-ink-2">{valid ? fmtUsd(n) : `${fmtUsd(field.min)} to ${fmtUsd(field.max)}`}</span>
+        <button
+          type="button"
+          className={btn}
+          disabled={busy || !dirty || !valid}
+          onClick={() => void save(String(n), () => setDraft(undefined))}
+        >
+          {busy ? 'Saving…' : 'Save'}
+        </button>
+        <span className="text-[11px] text-ink-muted">
+          current:{' '}
+          <span className="num text-ink-2">
+            {state ? (state.value !== null ? fmtUsd(state.value) : `unset (${fmtUsd(state.effective)})`) : '…'}
+          </span>
+        </span>
+        <NoteText note={note} />
+      </div>
+      <p className="pl-[72px] text-[11px] text-ink-muted">{field.hint}</p>
+    </div>
+  );
+}
+
+function ChainsRow({ state, token, onSaved }: { state?: SettingState; token: string; onSaved: () => void }) {
+  const [draft, setDraft] = useState<string[] | undefined>();
+  const { busy, note, save, clearNote } = useSave('PROVENANCE_CHAINS', token, onSaved);
+  const saved = chainsOf(state?.effective);
+  const picked = draft ?? saved;
+  const ordered = CHAIN_OPTIONS.filter((c) => picked.includes(c));
+  const dirty = state !== undefined && ordered.join(',') !== saved.join(',');
+  const toggle = (c: string) => {
+    setDraft(picked.includes(c) ? picked.filter((x) => x !== c) : [...picked, c]);
+    clearNote();
+  };
+
+  return (
+    <div className="flex flex-col gap-1">
+      <div className="flex flex-wrap items-center gap-2">
+        <span id="chains-label" className="w-16 text-[11px] text-ink-muted">
+          Chains
+        </span>
+        <div role="group" aria-labelledby="chains-label" className="flex flex-wrap gap-x-3 gap-y-1">
+          {CHAIN_OPTIONS.map((c) => (
+            <label key={c} className="num inline-flex items-center gap-1 text-[11px] text-ink-2">
+              <input
+                type="checkbox"
+                checked={picked.includes(c)}
+                disabled={busy || !state}
+                onChange={() => toggle(c)}
+              />
+              {c}
+            </label>
+          ))}
+        </div>
+      </div>
+      <div className="flex flex-wrap items-center gap-2 pl-[72px]">
+        <button
+          type="button"
+          className={btn}
+          disabled={busy || !dirty}
+          onClick={() => void save(ordered.join(','), () => setDraft(undefined))}
+        >
+          {busy ? 'Saving…' : 'Save'}
+        </button>
+        <button
+          type="button"
+          className={btn}
+          disabled={busy || !state}
+          onClick={() => {
+            setDraft(['solana', 'ethereum', 'base']);
+            clearNote();
+          }}
+          title="Select solana, ethereum and base (then Save)"
+        >
+          solana, ethereum, base
+        </button>
+        <span className="text-[11px] text-ink-muted">
+          current:{' '}
+          <span className="num text-ink-2">
+            {state ? (state.value ? state.value : 'unset (every chain the feeds return)') : '…'}
+          </span>
+        </span>
+        <NoteText note={note} />
+      </div>
+      <p className="pl-[72px] text-[11px] text-ink-muted">
+        Chains the trending lane scans. Nothing selected means every chain the feeds return, which is mostly Solana;
+        saving an empty selection unsets the variable. Ethereum, then Base, fill the per-run cap first regardless of order.
+      </p>
+    </div>
+  );
+}
+
 export function SettingsPanel() {
   const token = useAdminToken();
   const [settings, setSettings] = useState<Record<string, SettingState> | undefined>();
@@ -320,6 +536,14 @@ export function SettingsPanel() {
       {SETTING_FIELDS.map((f) => (
         <SettingRow key={f.name} field={f} state={settings?.[f.name]} token={token} onSaved={load} />
       ))}
+      {NUMBER_FIELDS.map((f) => (
+        <NumberRow key={f.name} field={f} state={settings?.[f.name]} token={token} onSaved={load} />
+      ))}
+      <ChainsRow state={settings?.PROVENANCE_CHAINS} token={token} onSaved={load} />
+      <p className="text-[11px] text-ink-muted">
+        Liquidity, market cap and chains are stored as GitHub repository variables; /live follows them within about five
+        minutes.
+      </p>
     </section>
   );
 }

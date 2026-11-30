@@ -16,6 +16,7 @@ import {
   triageOrder,
 } from '@provenance/sources';
 import { reportedTokens } from '@/lib/data';
+import { getLiveOverrides } from '@/lib/liveSettings';
 
 /**
  * Live discovery for the /live page: the same first stages the worker runs
@@ -58,6 +59,8 @@ export interface LivePayload {
   dbAvailable: boolean;
   nearMissSupported: boolean;
   errors: { source: string; error: string }[];
+  /** The scan filters this snapshot was built with (GitHub variables when readable, else env/defaults). */
+  effective: { chains: string[]; minLiquidityUsd: number; maxMarketCapUsd: number };
   counts: { trending: number; launches: number; kept: number; nearMiss: number; dropped: number };
   rows: LiveRow[];
 }
@@ -135,7 +138,9 @@ function toRow(
 
 async function build(): Promise<LivePayload> {
   // Vercel's filesystem is read-only outside /tmp; core creates the RPC cache dir at load.
-  const app = loadConfig({ ...process.env, RPC_CACHE_DIR: process.env.RPC_CACHE_DIR ?? tmpdir() + '/provenance-rpc-cache' });
+  // GitHub repository variables (what the worker runs with) override process.env when readable.
+  const overrides = await getLiveOverrides();
+  const app = loadConfig({ ...process.env, ...overrides, RPC_CACHE_DIR: process.env.RPC_CACHE_DIR ?? tmpdir() + '/provenance-rpc-cache' });
   const log = silentLogger;
   const discovery = await discoverTrending(app, log);
   const merged = mergeToSnapshots(discovery.entries);
@@ -182,6 +187,11 @@ async function build(): Promise<LivePayload> {
     cached: false,
     dbAvailable: seen.ok,
     nearMissSupported: nearMiss !== undefined,
+    effective: {
+      chains: [...app.pipeline.chains],
+      minLiquidityUsd: app.pipeline.minLiquidityUsd,
+      maxMarketCapUsd: app.pipeline.maxMarketCapUsd,
+    },
     errors: discovery.errors.map((e) => ({ source: String(e.source), error: String(e.error).slice(0, 200) })),
     counts: {
       trending: trending.length,
