@@ -65,7 +65,8 @@ them runs in a scheduled workflow.
    **The seed file's addresses were written from memory**; that check is the
    safety net, so read the "skip" lines. Chains: `ethereum`, `base`, `solana`.
 2. **backfill**: for winners with no positions (or `--token`): early buyers
-   (Ethereum, Base: Etherscan token transfers out of the launch pools;
+   (Ethereum: Etherscan token transfers out of the launch pools; Base: Alchemy
+   asset transfers when `ALCHEMY_API_KEY` is set, else Blockscout;
    Solana: Helius transactions of the mint) and, on Solana, current top
    holders. The first buy also fills in the winner's `launchedAt`.
 3. **activity**: for wallets in 2+ winners with no activity row (or one older
@@ -84,6 +85,7 @@ top holders. An empty list costs one query and changes nothing.
 | Key | Needed for | Without it |
 |---|---|---|
 | `ETHERSCAN_API_KEY` | Ethereum: early buyers, activity | `ethereum skipped: ETHERSCAN_API_KEY not set` (one line per chain). Base does not need it (Blockscout, below) |
+| `ALCHEMY_API_KEY` | Base: early buyers | Base falls back to Blockscout (Cloudflare-challenged from GitHub runners). Set it as the `ALCHEMY_API_KEY` repository secret for `wallets.yml`; the free tier is enough |
 | `HELIUS_API_KEY` | Solana: early buyers, activity | `solana skipped: HELIUS_API_KEY not set`, one line; EVM carries on |
 
 Solana is optional. `getTransactionsForAddress` is a Helius-only method, not
@@ -108,6 +110,25 @@ prints Helius's error as a note and writes nothing for that token.
   from then on (Etherscan is asked at most once per chain per run). The
   Etherscan key is never sent to Blockscout. Its own rate limiter waits 300 ms
   between calls.
+- **Alchemy, free key (Base early buyers).** Etherscan's free key refuses Base
+  and Blockscout serves a Cloudflare challenge to GitHub runners, so with
+  `ALCHEMY_API_KEY` set the Base backfill reads the chain directly
+  (`https://base-mainnet.g.alchemy.com/v2/<key>`). The free tier limits
+  `eth_getLogs` to a 10-block range, which is useless for a token's history,
+  so `alchemy_getAssetTransfers` is used instead: the token's ERC-20 transfers,
+  oldest first, 1000 per page, up to 3 pages. A buy is a transfer from a
+  contract (pool or router) to an EOA, decided by one batched `eth_getCode`
+  per page (20 addresses per batch, spaced, with backoff on HTTP 429; EIP-7702 delegated accounts count as
+  EOAs). Mints, transfers to contracts and wallet-to-wallet transfers are not
+  buys. That is about 1-3 transfer calls plus a few small code batches per page, per
+  token, and no pool list is needed. The key sits in the URL path, so it is
+  redacted from every note. Without the key, Base goes through Blockscout as
+  before.
+- **Base activity is not measured.** `wallets activity` skips every Base wallet
+  before any request and prints `base: activity not measured (Base wallets
+  stay unranked)` once. They have no activity row, so `rank` leaves them
+  `unverified` (score 0) and they are never matched against a live token. This
+  is intentional: there is no free per-wallet history source for Base.
 - **Cloudflare.** Blockscout may answer bots with a Cloudflare challenge page
   instead of JSON. That prints `Blockscout returned a non-JSON page (likely a
   bot challenge) for <chain>`, the token or wallet gets no rows, and nothing
@@ -127,7 +148,7 @@ Frugality rules (the explorer key is shared and small):
   `truncated`.
 - `activity` drops wallets that are known infrastructure (exchange, router,
   pool, burn address) before calling anything, and prints how many.
-- `backfill` and `activity` end with an approximate request count per host.
+- `backfill` and `activity` end with an approximate request count per host (etherscan, blockscout, alchemy).
 
 ## Limitations
 

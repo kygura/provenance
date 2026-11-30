@@ -98,10 +98,10 @@ const FREE_TIER_REFUSAL = /free api access is not supported for this chain/i;
 const REFUSED_CHAINS = new Set<Chain>();
 /** getblocknobytime answers by (chain, timestamp, closest): every wallet of a run shares one window. */
 const BLOCK_MEMO = new Map<string, Promise<string | undefined>>();
-const REQUEST_COUNTS = { etherscan: 0, blockscout: 0 };
+const REQUEST_COUNTS = { etherscan: 0, blockscout: 0, alchemy: 0 };
 
 /** Approximate HTTP requests sent per host since the last reset (retries included). */
-export function getRequestCounts(): { etherscan: number; blockscout: number } {
+export function getRequestCounts(): { etherscan: number; blockscout: number; alchemy: number } {
   return { ...REQUEST_COUNTS };
 }
 
@@ -111,6 +111,7 @@ export function resetHistoryState(): void {
   BLOCK_MEMO.clear();
   REQUEST_COUNTS.etherscan = 0;
   REQUEST_COUNTS.blockscout = 0;
+  REQUEST_COUNTS.alchemy = 0;
 }
 
 /** Whether the chain can be read without ETHERSCAN_API_KEY. */
@@ -327,6 +328,240 @@ export async function fetchEvmEarlyBuyers(input: EvmEarlyBuyersInput): Promise<B
     return { positions };
   }
   return { positions, launchedAt: isoFromSeconds(launchSeconds) };
+}
+
+// ---------------------------------------------------------------- Alchemy
+
+/**
+ * Alchemy network slug per chain, for `https://{net}.g.alchemy.com/v2/{key}`.
+ * Used for Base early buyers: Etherscan's free key refuses Base, Blockscout
+ * challenges GitHub runners, and Alchemy's free-tier `eth_getLogs` is limited
+ * to a 10-block range, so `alchemy_getAssetTransfers` reads the history instead.
+ */
+export const ALCHEMY_NETWORKS: Partial<Record<Chain, string>> = {
+  base: 'base-mainnet',
+  ethereum: 'eth-mainnet',
+};
+/**
+ * The free tier meters compute units per second: a 100-call getCode batch
+ * tripped HTTP 429 in a live run, so batches stay small, calls are spaced,
+ * and a 429 is retried with backoff rather than dropped.
+ */
+const DEFAULT_ALCHEMY_GAP_MS = 300;
+/** `eth_getCode` calls per JSON-RPC batch. */
+const ALCHEMY_CODE_BATCH = 20;
+/** Waits before each retry of an HTTP 429, in ms. */
+const ALCHEMY_RETRY_MS = [1000, 2500, 5000];
+/** `maxCount` of a transfers page (hex, 1000). */
+const ALCHEMY_PAGE_COUNT = '0x3e8';
+
+export interface AlchemyBuyersInput extends HistoryOptions {
+  chain: Chain;
+  token: string;
+  alchemyApiKey: string;
+  /** Most positions returned. */
+  limit?: number;
+  /** `alchemy_getAssetTransfers` pages read, 1000 transfers each. */
+  maxPages?: number;
+  /** Backoff waits for HTTP 429 retries, in ms (tests pass zeros). */
+  retryMs?: readonly number[];
+}
+
+interface AlchemyTransfer {
+  from?: unknown;
+  to?: unknown;
+  blockNum?: unknown;
+  metadata?: { blockTimestamp?: unknown };
+}
+
+interface AlchemyCtx {
+  url: string;
+  key: string;
+  notes: string[];
+  fetchImpl?: typeof fetch;
+  gapMs: number;
+  /** Test hook: backoff waits for HTTP 429 retries. */
+  retryMs?: readonly number[];
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+/** POSTs one JSON body to Alchemy. Undefined on any failure, with a key-free note. */
+async function alchemyPost(ctx: AlchemyCtx, body: unknown, attempt = 0): Promise<unknown | undefined> {
+  const limiter = limiterFor(new URL(ctx.url).host, ctx.gapMs);
+  try {
+    REQUEST_COUNTS.alchemy += 1;
+    const response = await limiter.run(() =>
+      (ctx.fetchImpl ?? fetch)(ctx.url, {
+        method: 'POST',
+        headers: { accept: 'application/json', 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+        signal: AbortSignal.any([AbortSignal.timeout(ctx.timeoutMs ?? 20_000), ...(ctx.signal ? [ctx.signal] : [])]),
+      }),
+    );
+    const text = await response.text();
+    if (response.status === 429 && attempt < ALCHEMY_RETRY_MS.length) {
+      await new Promise((resolve) => setTimeout(resolve, ctx.retryMs?.[attempt] ?? ALCHEMY_RETRY_MS[attempt]));
+      return alchemyPost(ctx, body, attempt + 1);
+    }
+    if (!response.ok) {
+      ctx.notes.push(`Alchemy answered HTTP ${response.status}${response.status === 429 ? ` after ${attempt} retries` : ''}.`);
+      return undefined;
+    }
+    try {
+      return JSON.parse(text) as unknown;
+    } catch {
+      ctx.notes.push(`Alchemy answered a non-JSON page (HTTP ${response.status}).`);
+      return undefined;
+    }
+  } catch (error) {
+    ctx.notes.push(`Alchemy request failed: ${errorText(error, ctx.key)}`);
+    return undefined;
+  }
+}
+
+const isEoaCode = (code: string): boolean => code === '0x' || code === '0x0' || code.toLowerCase().startsWith('0xef0100');
+
+/**
+ * `eth_getCode` for addresses not yet in `known`, in small JSON-RPC batches.
+ * Fills `known` with true (contract) or false (EOA, including EIP-7702
+ * delegated accounts); an address the node did not answer stays out.
+ */
+async function alchemyCodeBatch(ctx: AlchemyCtx, addresses: readonly string[], known: Map<string, boolean>): Promise<void> {
+  const todo = [...new Set(addresses)].filter((address) => !known.has(address));
+  for (let i = 0; i < todo.length; i += ALCHEMY_CODE_BATCH) {
+    const chunk = todo.slice(i, i + ALCHEMY_CODE_BATCH);
+    const body = chunk.map((address, index) => ({ jsonrpc: '2.0', id: index, method: 'eth_getCode', params: [address, 'latest'] }));
+    const answer = await alchemyPost(ctx, body);
+    if (!Array.isArray(answer)) {
+      if (answer !== undefined) ctx.notes.push('Alchemy eth_getCode batch returned an unexpected payload.');
+      continue;
+    }
+    for (const entry of answer as { id?: unknown; result?: unknown }[]) {
+      const address = typeof entry?.id === 'number' ? chunk[entry.id] : undefined;
+      if (address !== undefined && typeof entry.result === 'string') known.set(address, !isEoaCode(entry.result));
+    }
+  }
+}
+
+/**
+ * First buyers of an EVM token read straight from the chain through Alchemy's
+ * `alchemy_getAssetTransfers` (oldest first), for Base. No pool list is needed:
+ * a buy is a transfer whose sender is a contract (a pool or router) and whose
+ * recipient is an EOA. Mints from the zero address, transfers to contracts and
+ * EOA-to-EOA transfers are not buys. Code is read once per distinct address
+ * through one JSON-RPC batch per page. About 1-3 calls per token.
+ *
+ * A buy through an unlabelled aggregator is credited to its recipient, which
+ * is the person: no router sits between them and the token after the swap.
+ * The first transfer per buyer counts; rank is first-buy order.
+ */
+export async function fetchEvmEarlyBuyersAlchemy(input: AlchemyBuyersInput): Promise<BuyerHistory> {
+  const { notes } = input;
+  const key = (input.alchemyApiKey ?? '').trim();
+  try {
+    if (!key) {
+      notes.push('early buyers not read: ALCHEMY_API_KEY is not set.');
+      return { positions: [] };
+    }
+    const net = ALCHEMY_NETWORKS[input.chain];
+    if (!net) {
+      notes.push(`early buyers not read: no Alchemy network known for ${input.chain}.`);
+      return { positions: [] };
+    }
+    const token = input.token.toLowerCase();
+    const tokenId = makeTokenId(input.chain, token);
+    const limit = Math.max(1, input.limit ?? 200);
+    const maxPages = input.maxPages ?? 3;
+    const ctx: AlchemyCtx = {
+      url: `https://${net}.g.alchemy.com/v2/${key}`,
+      key,
+      notes,
+      gapMs: input.rateLimitMs ?? DEFAULT_ALCHEMY_GAP_MS,
+      ...(input.retryMs ? { retryMs: input.retryMs } : {}),
+      ...(input.fetchImpl ? { fetchImpl: input.fetchImpl } : {}),
+      ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+      ...(input.signal ? { signal: input.signal } : {}),
+    };
+
+    const isContract = new Map<string, boolean>();
+    const positions: WalletPosition[] = [];
+    const seen = new Set<string>();
+    let launchMs: number | undefined;
+    let pageKey: string | undefined;
+    for (let page = 0; page < maxPages; page++) {
+      const answer = (await alchemyPost(ctx, {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'alchemy_getAssetTransfers',
+        params: [
+          {
+            fromBlock: '0x0',
+            toBlock: 'latest',
+            contractAddresses: [token],
+            category: ['erc20'],
+            order: 'asc',
+            withMetadata: true,
+            excludeZeroValue: true,
+            maxCount: ALCHEMY_PAGE_COUNT,
+            ...(pageKey ? { pageKey } : {}),
+          },
+        ],
+      })) as { result?: { transfers?: unknown; pageKey?: unknown }; error?: { message?: unknown } } | undefined;
+      if (answer === undefined) break;
+      if (answer?.error) {
+        notes.push(`Alchemy said "${redact(String(answer.error.message ?? 'unknown error'), key).slice(0, 160)}".`);
+        break;
+      }
+      const transfers = answer?.result?.transfers;
+      if (!Array.isArray(transfers)) {
+        notes.push('Alchemy alchemy_getAssetTransfers returned an unexpected payload (no result.transfers array).');
+        break;
+      }
+
+      const rows = (transfers as AlchemyTransfer[]).flatMap((row) => {
+        const from = lower(row.from);
+        const to = lower(row.to);
+        const stamp = typeof row.metadata?.blockTimestamp === 'string' ? Date.parse(row.metadata.blockTimestamp) : Number.NaN;
+        return from && to && Number.isFinite(stamp) ? [{ from, to, ms: stamp }] : [];
+      });
+      // Code for every distinct sender and recipient, one batch per page. Zero and burn addresses need none.
+      await alchemyCodeBatch(
+        ctx,
+        rows.flatMap((r) => [r.from, r.to]).filter((a) => !isZeroAddress(a) && !isEvmBurnAddress(a)),
+        isContract,
+      );
+      for (const row of rows) {
+        if (isZeroAddress(row.from) || isEvmBurnAddress(row.from)) continue; // a mint
+        if (isContract.get(row.from) !== true || isContract.get(row.to) !== false) continue;
+        if (row.to === token || isZeroAddress(row.to) || isEvmBurnAddress(row.to)) continue;
+        launchMs ??= row.ms;
+        if (seen.has(row.to) || labelIsExcluded(lookupEvmAddress(row.to)?.label)) continue;
+        seen.add(row.to);
+        positions.push({
+          wallet: row.to,
+          chain: input.chain,
+          tokenId,
+          role: 'early-buyer',
+          firstBuyAt: new Date(row.ms).toISOString(),
+          minutesAfterLaunch: Math.max(0, (row.ms - launchMs) / 60_000),
+          rank: positions.length + 1,
+        });
+        if (positions.length >= limit) break;
+      }
+      const next = answer.result?.pageKey;
+      pageKey = typeof next === 'string' && next ? next : undefined;
+      if (positions.length >= limit || !pageKey) break;
+    }
+    if (launchMs === undefined) {
+      notes.push(`no buy (contract to EOA transfer) found for ${token} in the pages read.`);
+      return { positions };
+    }
+    return { positions, launchedAt: new Date(launchMs).toISOString() };
+  } catch (error) {
+    notes.push(`Alchemy early buyers failed: ${errorText(error, key)}`);
+    return { positions: [] };
+  }
 }
 
 export interface EvmActivityInput extends HistoryOptions {
