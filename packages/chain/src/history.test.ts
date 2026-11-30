@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test';
+import { beforeEach, describe, expect, test } from 'bun:test';
 import {
   fetchEvmEarlyBuyers,
   fetchEvmWalletActivity,
@@ -6,11 +6,16 @@ import {
   fetchSolanaTopHolders,
   fetchSolanaWalletActivity,
   fetchWalletActivity,
+  getRequestCounts,
+  resetHistoryState,
   solanaBuyer,
   solanaMintsGained,
   type HeliusTx,
 } from './history';
+import { MAX_TOKENS_TRADED } from '@provenance/core';
 import { MockRpcTransport } from './mock';
+
+beforeEach(() => resetHistoryState());
 
 const KEY = 'SECRETKEY123';
 const TOKEN = '0xaaaa000000000000000000000000000000000001';
@@ -117,20 +122,61 @@ describe('fetchEvmEarlyBuyers', () => {
   });
 });
 
-describe('base chain through Etherscan V2', () => {
-  test('early buyers and activity both use chainid 8453 and the base token id', async () => {
-    const f = recorder((url) =>
-      url.searchParams.get('action') === 'getblocknobytime'
-        ? { status: '1', result: '10' }
-        : url.searchParams.get('contractaddress')
-          ? { status: '1', result: [tx(POOL, '0xaaa1', T0)] }
-          : { status: '1', result: [{ to: '0xaaa1', contractAddress: TOKEN, from: POOL }] },
-    );
-    const early = await fetchEvmEarlyBuyers({ chain: 'base', token: TOKEN, pools: [POOL], etherscanApiKey: KEY, notes: [], fetchImpl: f.impl, rateLimitMs: 0 });
+describe('base chain through Blockscout', () => {
+  const blockscoutBody = (url: URL) =>
+    url.searchParams.get('action') === 'getblocknobytime'
+      ? { status: '1', result: { blockNumber: '10' } }
+      : url.searchParams.get('contractaddress')
+        ? { status: '1', result: [tx(POOL, '0xaaa1', T0)] }
+        : { status: '1', result: [{ to: '0xaaa1', contractAddress: TOKEN, from: POOL }] };
+
+  test('early buyers and activity go to Blockscout, with no apikey or chainid, and work without a key', async () => {
+    const f = recorder(blockscoutBody);
+    const notes: string[] = [];
+    const early = await fetchEvmEarlyBuyers({ chain: 'base', token: TOKEN, pools: [POOL], etherscanApiKey: '', notes, fetchImpl: f.impl, rateLimitMs: 0 });
     expect(early.positions[0]).toMatchObject({ chain: 'base', tokenId: `base:${TOKEN}` });
-    const activity = await fetchWalletActivity({ chain: 'base', wallet: '0xAAA1', etherscanApiKey: KEY, notes: [], fetchImpl: f.impl, rateLimitMs: 0 });
+    const activity = await fetchWalletActivity({ chain: 'base', wallet: '0xAAA1', notes, fetchImpl: f.impl, rateLimitMs: 0 });
     expect(activity).toMatchObject({ chain: 'base', tokensTraded: 1 });
-    expect(f.seen.every((u) => u.searchParams.get('chainid') === '8453')).toBe(true);
+    expect(notes).toEqual([]);
+    expect(f.seen.every((u) => u.host === 'base.blockscout.com' && u.pathname === '/api')).toBe(true);
+    expect(f.seen.every((u) => !u.searchParams.has('apikey') && !u.searchParams.has('chainid'))).toBe(true);
+    // A key that is set is still never sent to Blockscout.
+    const keyed = recorder(blockscoutBody);
+    await fetchEvmEarlyBuyers({ chain: 'base', token: TOKEN, pools: [POOL], etherscanApiKey: KEY, notes: [], fetchImpl: keyed.impl, rateLimitMs: 0 });
+    expect(keyed.seen.every((u) => !u.toString().includes(KEY))).toBe(true);
+    expect(getRequestCounts().etherscan).toBe(0);
+    expect(getRequestCounts().blockscout).toBe(f.seen.length + keyed.seen.length);
+  });
+
+  test('a Cloudflare challenge page is a note, not a throw', async () => {
+    const f = recorder(() => new Response('<html><title>Just a moment...</title></html>', { status: 403, headers: { 'content-type': 'text/html' } }));
+    const notes: string[] = [];
+    const out = await fetchEvmEarlyBuyers({ chain: 'base', token: TOKEN, pools: [POOL], etherscanApiKey: '', notes, fetchImpl: f.impl, rateLimitMs: 0 });
+    expect(out.positions).toEqual([]);
+    expect(notes).toContain('Blockscout returned a non-JSON page (likely a bot challenge) for base');
+  });
+});
+
+describe('Etherscan free-tier refusal', () => {
+  const refusal = { status: '0', message: 'NOTOK', result: 'Free API access is not supported for this chain. Please upgrade your api plan for full chain coverage.' };
+
+  test('Etherscan is asked once per chain, then Blockscout answers, including the second call', async () => {
+    const f = recorder((url) => {
+      if (url.host === 'api.etherscan.io') return refusal;
+      return { status: '1', result: [tx(POOL, '0xaaa1', T0)] };
+    });
+    const notes: string[] = [];
+    const base = { token: TOKEN, pools: [POOL], etherscanApiKey: KEY, notes, fetchImpl: f.impl, rateLimitMs: 0 };
+    // Ethereum's free key works in reality; here it is refused, as for any chain the plan does not cover.
+    const first = await fetchEvmEarlyBuyers({ ...base, chain: 'ethereum' });
+    const second = await fetchEvmEarlyBuyers({ ...base, chain: 'ethereum' });
+    expect(first.positions).toHaveLength(1);
+    expect(second.positions).toHaveLength(1);
+    expect(f.seen.filter((u) => u.host === 'api.etherscan.io')).toHaveLength(1);
+    expect(f.seen.filter((u) => u.host === 'eth.blockscout.com')).toHaveLength(2);
+    expect(f.seen.filter((u) => u.host === 'eth.blockscout.com').every((u) => !u.searchParams.has('apikey'))).toBe(true);
+    expect(notes).toEqual([]);
+    expect(getRequestCounts()).toEqual({ etherscan: 1, blockscout: 2 });
   });
 });
 
@@ -172,6 +218,29 @@ describe('fetchEvmWalletActivity', () => {
     expect(out?.truncated).toBe(true);
     expect(out?.tokensTraded).toBe(1000); // same 1000 tokens on both pages
     expect(f.seen.filter((u) => u.searchParams.get('action') === 'tokentx')).toHaveLength(2);
+  });
+
+  test('the window is resolved once per chain: two wallets cost two block lookups, not four', async () => {
+    const f = recorder((url) => (url.searchParams.get('action') === 'getblocknobytime' ? { status: '1', result: '7' } : { status: '1', result: [] }));
+    const until = new Date('2024-12-31T00:00:00Z');
+    const common = { chain: 'ethereum' as const, etherscanApiKey: KEY, notes: [], fetchImpl: f.impl, rateLimitMs: 0, until, windowDays: 100 };
+    await fetchEvmWalletActivity({ ...common, wallet: WALLET });
+    await fetchEvmWalletActivity({ ...common, wallet: other(5) });
+    expect(f.seen.filter((u) => u.searchParams.get('action') === 'getblocknobytime')).toHaveLength(2);
+    expect(f.seen.filter((u) => u.searchParams.get('action') === 'tokentx')).toHaveLength(2);
+  });
+
+  test('paging stops once distinct tokens pass MAX_TOKENS_TRADED, and the count is a floor', async () => {
+    const page = (n: number) => Array.from({ length: 1000 }, (_, i) => ({ to: WALLET.toLowerCase(), contractAddress: other(n * 1000 + i + 1), from: other(9) }));
+    let served = 0;
+    const f = recorder((url) => {
+      if (url.searchParams.get('action') === 'getblocknobytime') return { status: '1', result: '5' };
+      return { status: '1', result: page(served++) };
+    });
+    const out = await fetchEvmWalletActivity({ chain: 'ethereum', wallet: WALLET, etherscanApiKey: KEY, notes: [], fetchImpl: f.impl, rateLimitMs: 0, maxPages: 10 });
+    expect(out?.truncated).toBe(true);
+    expect(out!.tokensTraded).toBeGreaterThan(MAX_TOKENS_TRADED);
+    expect(f.seen.filter((u) => u.searchParams.get('action') === 'tokentx')).toHaveLength(2); // 2000 > 1500; pages 3-10 never read
   });
 
   test('a window that cannot be resolved, or no key, gives undefined and a note', async () => {

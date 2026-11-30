@@ -83,7 +83,7 @@ top holders. An empty list costs one query and changes nothing.
 
 | Key | Needed for | Without it |
 |---|---|---|
-| `ETHERSCAN_API_KEY` | Ethereum and Base: early buyers, activity | `ethereum skipped: ETHERSCAN_API_KEY not set` (one line per chain) |
+| `ETHERSCAN_API_KEY` | Ethereum: early buyers, activity | `ethereum skipped: ETHERSCAN_API_KEY not set` (one line per chain). Base does not need it (Blockscout, below) |
 | `HELIUS_API_KEY` | Solana: early buyers, activity | `solana skipped: HELIUS_API_KEY not set`, one line; EVM carries on |
 
 Solana is optional. `getTransactionsForAddress` is a Helius-only method, not
@@ -93,8 +93,41 @@ transactions returned (full mode, 10-credit minimum), and the free plan has
 unconfirmed**: the method page does not say. If it is refused, the backfill
 prints Helius's error as a note and writes nothing for that token.
 
-Etherscan V2 is rate limited (5 calls/s on the free tier; the fetchers wait
-220 ms between calls). Base is chain id 8453 on the same key.
+## Data sources
+
+- **Etherscan V2, free key (Ethereum).** Token transfers and
+  `getblocknobytime`. The free plan allows 5 calls/s and a daily budget; the
+  fetchers wait 350 ms between calls (about 3/s).
+- **Blockscout, no key (Base, and a fallback).** Blockscout serves an
+  Etherscan-compatible API (`https://base.blockscout.com/api`,
+  `https://eth.blockscout.com/api`) with the same `module/action` calls. Etherscan's
+  free key refuses Base ("Free API access is not supported for this chain"),
+  so Base goes straight to Blockscout and `wallets` runs on Base without
+  `ETHERSCAN_API_KEY`. If Etherscan refuses any other chain with that message,
+  the chain is remembered for the rest of the process and read from Blockscout
+  from then on (Etherscan is asked at most once per chain per run). The
+  Etherscan key is never sent to Blockscout. Its own rate limiter waits 300 ms
+  between calls.
+- **Cloudflare.** Blockscout may answer bots with a Cloudflare challenge page
+  instead of JSON. That prints `Blockscout returned a non-JSON page (likely a
+  bot challenge) for <chain>`, the token or wallet gets no rows, and nothing
+  is retried or bypassed. Run again later or from another network.
+- **RPC (`eth_getCode`).** `activity` checks each EVM candidate over the
+  configured RPC (`RPC_ETHEREUM`, `RPC_BASE`, else the public defaults), one
+  batch per chain. A contract (MEV bot, router) gets an activity row marked
+  past the spray ceiling, so `rank` excludes it (shown as `spray`) without any
+  explorer call. If the RPC check fails, wallets take the normal path.
+
+Frugality rules (the explorer key is shared and small):
+
+- The activity window is resolved to blocks once per chain per run, not twice
+  per wallet.
+- A wallet's transfers stop paging once it has received more than 1500
+  distinct tokens (it would be excluded as spray anyway); the row is marked
+  `truncated`.
+- `activity` drops wallets that are known infrastructure (exchange, router,
+  pool, burn address) before calling anything, and prints how many.
+- `backfill` and `activity` end with an approximate request count per host.
 
 ## Limitations
 

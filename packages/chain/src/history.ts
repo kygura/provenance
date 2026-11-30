@@ -12,7 +12,7 @@
  * read it" must not read as "nobody bought". Notes never carry an API key:
  * they are printed and may be pasted into an issue.
  */
-import { RateLimiter, silentLogger, tokenId as makeTokenId, type Chain, type WalletActivity, type WalletPosition } from '@provenance/core';
+import { MAX_TOKENS_TRADED, RateLimiter, silentLogger, tokenId as makeTokenId, type Chain, type WalletActivity, type WalletPosition } from '@provenance/core';
 import { isZeroAddress } from './abi';
 import { ETHERSCAN_CHAIN_IDS, ETHERSCAN_V2_URL } from './explorer';
 import { isEvmBurnAddress, labelIsExcluded, lookupEvmAddress, lookupSolanaAddress } from './labels';
@@ -37,7 +37,10 @@ export interface HistoryOptions {
   /** Receives the reason whenever a result is partial or empty. */
   notes: string[];
   fetchImpl?: typeof fetch;
-  /** Minimum gap between calls to one host. Etherscan free tier allows 5/s. */
+  /**
+   * Minimum gap between calls to one host. Defaults: 350 ms for Etherscan (the
+   * free tier allows 5/s; this stays near 3/s) and 300 ms for Blockscout.
+   */
   rateLimitMs?: number;
   timeoutMs?: number;
   signal?: AbortSignal;
@@ -74,7 +77,46 @@ function limiterFor(host: string, gapMs: number): RateLimiter {
 
 const isoFromSeconds = (seconds: number): string => new Date(seconds * 1000).toISOString();
 
-// ---------------------------------------------------------------- Etherscan
+// ---------------------------------------------------------------- Etherscan / Blockscout
+
+/**
+ * Blockscout's Etherscan-compatible API, one per chain. It needs no key, which
+ * is why it exists here: Etherscan's free key refuses Base ("Free API access
+ * is not supported for this chain").
+ */
+export const BLOCKSCOUT_API_URLS: Partial<Record<Chain, string>> = {
+  base: 'https://base.blockscout.com/api',
+  ethereum: 'https://eth.blockscout.com/api',
+};
+/** Chains read from Blockscout without asking Etherscan first (known refused on the free key). */
+const BLOCKSCOUT_FIRST: ReadonlySet<Chain> = new Set<Chain>(['base']);
+const DEFAULT_ETHERSCAN_GAP_MS = 350;
+const DEFAULT_BLOCKSCOUT_GAP_MS = 300;
+const FREE_TIER_REFUSAL = /free api access is not supported for this chain/i;
+
+/** Chains whose Etherscan free tier refused us in this process: Etherscan is not asked again. */
+const REFUSED_CHAINS = new Set<Chain>();
+/** getblocknobytime answers by (chain, timestamp, closest): every wallet of a run shares one window. */
+const BLOCK_MEMO = new Map<string, Promise<string | undefined>>();
+const REQUEST_COUNTS = { etherscan: 0, blockscout: 0 };
+
+/** Approximate HTTP requests sent per host since the last reset (retries included). */
+export function getRequestCounts(): { etherscan: number; blockscout: number } {
+  return { ...REQUEST_COUNTS };
+}
+
+/** Clears request counters, remembered refusals and memoised block lookups. Tests, and a fresh CLI run. */
+export function resetHistoryState(): void {
+  REFUSED_CHAINS.clear();
+  BLOCK_MEMO.clear();
+  REQUEST_COUNTS.etherscan = 0;
+  REQUEST_COUNTS.blockscout = 0;
+}
+
+/** Whether the chain can be read without ETHERSCAN_API_KEY. */
+export function evmHistoryNeedsKey(chain: Chain): boolean {
+  return !(BLOCKSCOUT_FIRST.has(chain) && BLOCKSCOUT_API_URLS[chain]);
+}
 
 interface EtherscanBody {
   status?: unknown;
@@ -87,50 +129,102 @@ interface EtherscanContext extends HistoryOptions {
   key: string;
 }
 
-/**
- * One Etherscan V2 call. Undefined on any failure, with the reason in `notes`;
- * an empty `[]` for "No transactions found". Backs off once on a rate limit.
- */
-async function etherscan(ctx: EtherscanContext, params: Record<string, string>): Promise<unknown | undefined> {
-  const chainId = ETHERSCAN_CHAIN_IDS[ctx.chain];
-  if (chainId === undefined) {
-    ctx.notes.push(`no Etherscan V2 chain id for ${ctx.chain}.`);
-    return undefined;
+type Backend = 'etherscan' | 'blockscout';
+interface ApiOutcome {
+  value: unknown | undefined;
+  /** Etherscan said its free tier does not cover this chain. */
+  refused?: boolean;
+}
+
+/** One call to one backend. Never throws; failures are notes. Backs off once on a rate limit. */
+async function callApi(ctx: EtherscanContext, backend: Backend, params: Record<string, string>): Promise<ApiOutcome> {
+  const name = backend === 'etherscan' ? 'Etherscan' : 'Blockscout';
+  let url: URL;
+  if (backend === 'etherscan') {
+    const chainId = ETHERSCAN_CHAIN_IDS[ctx.chain];
+    if (chainId === undefined) {
+      ctx.notes.push(`no Etherscan V2 chain id for ${ctx.chain}.`);
+      return { value: undefined };
+    }
+    url = new URL(ETHERSCAN_V2_URL);
+    for (const [k, v] of Object.entries({ chainid: String(chainId), ...params, apikey: ctx.key })) url.searchParams.set(k, v);
+  } else {
+    // The Etherscan key is never sent to Blockscout.
+    url = new URL(BLOCKSCOUT_API_URLS[ctx.chain] as string);
+    for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
   }
-  const url = new URL(ETHERSCAN_V2_URL);
-  for (const [k, v] of Object.entries({ chainid: String(chainId), ...params, apikey: ctx.key })) url.searchParams.set(k, v);
-  const limiter = limiterFor(url.host, ctx.rateLimitMs ?? 220);
+  const key = backend === 'etherscan' ? ctx.key : '';
+  const limiter = limiterFor(url.host, ctx.rateLimitMs ?? (backend === 'etherscan' ? DEFAULT_ETHERSCAN_GAP_MS : DEFAULT_BLOCKSCOUT_GAP_MS));
 
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
+      REQUEST_COUNTS[backend] += 1;
       const response = await limiter.run(() =>
         (ctx.fetchImpl ?? fetch)(url.toString(), {
           headers: { accept: 'application/json' },
           signal: AbortSignal.any([AbortSignal.timeout(ctx.timeoutMs ?? 20_000), ...(ctx.signal ? [ctx.signal] : [])]),
         }),
       );
-      if (!response.ok) {
-        ctx.notes.push(`Etherscan answered HTTP ${response.status}.`);
-        return undefined;
+      const text = await response.text();
+      let body: EtherscanBody;
+      try {
+        body = JSON.parse(text) as EtherscanBody;
+      } catch {
+        ctx.notes.push(
+          backend === 'blockscout'
+            ? `Blockscout returned a non-JSON page (likely a bot challenge) for ${ctx.chain}`
+            : `Etherscan answered a non-JSON page (HTTP ${response.status}).`,
+        );
+        return { value: undefined };
       }
-      const body = (await response.json()) as EtherscanBody;
-      if (Array.isArray(body?.result)) return body.result;
+      if (!response.ok) {
+        ctx.notes.push(`${name} answered HTTP ${response.status}.`);
+        return { value: undefined };
+      }
+      if (Array.isArray(body?.result)) return { value: body.result };
       const reason = typeof body?.result === 'string' ? body.result : String(body?.message ?? 'unknown error');
-      if (/no transactions found|no records found/i.test(`${body?.message} ${reason}`)) return [];
+      if (/no transactions found|no records found|no token transfers found/i.test(`${body?.message} ${reason}`)) return { value: [] };
+      if (backend === 'etherscan' && FREE_TIER_REFUSAL.test(`${body?.message} ${reason}`)) return { value: undefined, refused: true };
       if (attempt === 0 && /rate limit/i.test(reason)) {
         await new Promise((resolve) => setTimeout(resolve, 1_000));
         continue;
       }
-      // getblocknobytime answers status "1" with a string result.
-      if (String(body?.status) === '1') return body.result;
-      ctx.notes.push(`Etherscan said "${redact(reason, ctx.key).slice(0, 160)}".`);
-      return undefined;
+      // getblocknobytime answers status "1" with a string result (Blockscout: {blockNumber}).
+      if (String(body?.status) === '1') return { value: body.result };
+      ctx.notes.push(`${name} said "${redact(reason, key).slice(0, 160)}".`);
+      return { value: undefined };
     } catch (error) {
-      ctx.notes.push(`Etherscan request failed: ${errorText(error, ctx.key)}`);
-      return undefined;
+      ctx.notes.push(`${name} request failed: ${errorText(error, key)}`);
+      return { value: undefined };
     }
   }
-  return undefined;
+  return { value: undefined };
+}
+
+/**
+ * One explorer call, routed. Chains Etherscan's free tier refuses go to
+ * Blockscout: Base from the start, any other chain after Etherscan's refusal
+ * (remembered for the process, so Etherscan is asked at most once per chain).
+ * Undefined on any failure, with the reason in `notes`; `[]` for "no
+ * transactions found".
+ */
+async function etherscan(ctx: EtherscanContext, params: Record<string, string>): Promise<unknown | undefined> {
+  const hasBlockscout = BLOCKSCOUT_API_URLS[ctx.chain] !== undefined;
+  if (hasBlockscout && (BLOCKSCOUT_FIRST.has(ctx.chain) || REFUSED_CHAINS.has(ctx.chain))) {
+    return (await callApi(ctx, 'blockscout', params)).value;
+  }
+  if (!ctx.key) {
+    ctx.notes.push('ETHERSCAN_API_KEY is not set.');
+    return undefined;
+  }
+  const first = await callApi(ctx, 'etherscan', params);
+  if (!first.refused) return first.value;
+  if (!hasBlockscout) {
+    ctx.notes.push(`Etherscan's free tier does not cover ${ctx.chain}, and no Blockscout fallback is known for it.`);
+    return undefined;
+  }
+  REFUSED_CHAINS.add(ctx.chain);
+  return (await callApi(ctx, 'blockscout', params)).value;
 }
 
 interface TokenTx {
@@ -178,7 +272,7 @@ export interface EvmEarlyBuyersInput extends HistoryOptions {
 export async function fetchEvmEarlyBuyers(input: EvmEarlyBuyersInput): Promise<BuyerHistory> {
   const { notes } = input;
   const key = input.etherscanApiKey.trim();
-  if (!key) {
+  if (!key && evmHistoryNeedsKey(input.chain)) {
     notes.push('early buyers not read: ETHERSCAN_API_KEY is not set.');
     return { positions: [] };
   }
@@ -261,7 +355,7 @@ export interface EvmActivityInput extends HistoryOptions {
 export async function fetchEvmWalletActivity(input: EvmActivityInput): Promise<WalletActivity | undefined> {
   const { notes } = input;
   const key = input.etherscanApiKey.trim();
-  if (!key) {
+  if (!key && evmHistoryNeedsKey(input.chain)) {
     notes.push('activity not read: ETHERSCAN_API_KEY is not set.');
     return undefined;
   }
@@ -272,9 +366,22 @@ export async function fetchEvmWalletActivity(input: EvmActivityInput): Promise<W
   const untilSeconds = Math.floor(until.getTime() / 1000);
   const ctx: EtherscanContext = { ...input, key };
 
-  const block = async (timestamp: number, closest: 'before' | 'after') => {
-    const result = await etherscan(ctx, { module: 'block', action: 'getblocknobytime', timestamp: String(timestamp), closest });
-    return typeof result === 'string' && /^\d+$/.test(result) ? result : undefined;
+  const block = (timestamp: number, closest: 'before' | 'after'): Promise<string | undefined> => {
+    const memoKey = `${input.chain}|${timestamp}|${closest}`;
+    const hit = BLOCK_MEMO.get(memoKey);
+    if (hit) return hit;
+    const lookup = (async () => {
+      const result = await etherscan(ctx, { module: 'block', action: 'getblocknobytime', timestamp: String(timestamp), closest });
+      // Etherscan answers a bare string; Blockscout wraps it as {blockNumber}.
+      const value = typeof result === 'object' && result !== null && 'blockNumber' in result ? (result as { blockNumber: unknown }).blockNumber : result;
+      return typeof value === 'string' && /^\d+$/.test(value) ? value : undefined;
+    })();
+    BLOCK_MEMO.set(memoKey, lookup);
+    // A failed lookup is not remembered: the next wallet may succeed.
+    void lookup.then((v) => {
+      if (v === undefined) BLOCK_MEMO.delete(memoKey);
+    });
+    return lookup;
   };
   const startblock = await block(sinceSeconds, 'after');
   const endblock = await block(untilSeconds, 'before');
@@ -306,6 +413,11 @@ export async function fetchEvmWalletActivity(input: EvmActivityInput): Promise<W
     for (const row of rows as TokenTx[]) {
       const contract = lower(row.contractAddress);
       if (contract && lower(row.to) === wallet) tokens.add(contract);
+    }
+    // Past the spray ceiling the wallet is excluded whatever else it holds: stop spending requests.
+    if (tokens.size > MAX_TOKENS_TRADED) {
+      truncated = true;
+      break;
     }
     if (rows.length < ETHERSCAN_PAGE_SIZE) break;
     if (page === maxPages) truncated = true;
@@ -567,7 +679,7 @@ export async function fetchWalletActivity(
   if (input.chain === 'solana') {
     return fetchSolanaWalletActivity({ ...input, heliusApiKey: input.heliusApiKey ?? '' });
   }
-  if (ETHERSCAN_CHAIN_IDS[input.chain] !== undefined) {
+  if (ETHERSCAN_CHAIN_IDS[input.chain] !== undefined || BLOCKSCOUT_API_URLS[input.chain] !== undefined) {
     return fetchEvmWalletActivity({ ...input, etherscanApiKey: input.etherscanApiKey ?? '' });
   }
   input.notes.push(`no wallet-activity reader for ${input.chain}.`);
