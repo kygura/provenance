@@ -1,5 +1,5 @@
 import { LatestScanned, LiveScanner } from '@/components/LiveScanner';
-import { ScanButton, UnlockBox } from '@/components/Admin';
+import { ScanButton, SettingsPanel, UnlockBox } from '@/components/Admin';
 import { Panel, SiteNav } from '@/components/ui';
 import { actionsUrl } from '@/lib/admin';
 
@@ -26,6 +26,7 @@ export default function LivePage() {
             <UnlockBox />
           </div>
         </header>
+        <SettingsPanel />
         <Panel title="Discovery" subtitle="What the next run would see right now">
           <div className="-m-3">
             <LiveScanner />
