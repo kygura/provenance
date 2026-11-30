@@ -153,11 +153,20 @@ export function winnerWeight(winner: Pick<WinnerToken, 'launchedAt'>, now: Date)
   return 1 + RECENCY_BOOST * 0.5 ** (ageDays / RECENCY_HALF_LIFE_DAYS);
 }
 
-/** 1 at launch, 0.5 an hour in, falling toward 0. Untimed positions get `UNTIMED_EARLINESS`. */
+/**
+ * Entries inside this many minutes of launch all earn the same earliness.
+ * Launch-block and first-minutes buys are what sniper bots and insiders do;
+ * being faster than a person could read the token says speed, not judgment.
+ * So the credit stops rising at 15 minutes (0.8) instead of reaching 1 at
+ * block zero, and a sniper no longer outranks a picker on timing alone.
+ */
+export const EARLINESS_CAP_MINUTES = 15;
+
+/** 0.8 for the first 15 minutes, 0.5 an hour in, falling toward 0. Untimed positions get `UNTIMED_EARLINESS`. */
 export function earliness(position: Pick<WalletPosition, 'minutesAfterLaunch'>): number {
   const minutes = position.minutesAfterLaunch;
   if (minutes === undefined || !Number.isFinite(minutes)) return UNTIMED_EARLINESS;
-  return 1 / (1 + Math.max(0, minutes) / 60);
+  return 1 / (1 + Math.max(EARLINESS_CAP_MINUTES, minutes) / 60);
 }
 
 export interface RankInput {

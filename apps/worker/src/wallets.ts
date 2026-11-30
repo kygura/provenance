@@ -43,6 +43,9 @@ import {
   RpcClient,
 } from '@provenance/chain';
 import { evmHistoryNeedsKey, fetchEvmEarlyBuyersAlchemy, getRequestCounts, resetHistoryState } from '@provenance/chain/history';
+import { lookupFirstFunders } from '@provenance/chain/explorer';
+import { findHubFunders } from '@provenance/chain/evm';
+import { Budget } from '@provenance/chain/rpc';
 import { parseDexScreenerPairs } from '@provenance/sources';
 import type { PairFetcher } from './outcomes';
 
@@ -72,6 +75,10 @@ export interface WalletsDeps {
    * throw; an address it cannot decide is left out.
    */
   isContract?: (chain: Chain, addresses: readonly string[]) => Promise<Set<string>>;
+  /** `wallets funders`: wallet -> first funder, as `lookupFirstFunders` returns it. Defaults to Etherscan. */
+  lookupFunders?: (chain: Chain, addresses: readonly string[], notes: string[]) => Promise<Map<string, string | undefined>>;
+  /** `wallets funders`: which funders serve everyone (exchanges, bridges, busy EOAs). Defaults to `findHubFunders` over RPC. */
+  hubFunders?: (chain: Chain, funders: ReadonlyMap<string, string | undefined>) => Promise<Set<string>>;
 }
 
 /** Wallets per `eth_getCode` batch. */
@@ -137,6 +144,11 @@ export interface WalletsFlags {
   /** activity: re-measure wallets whose row is still fresh. */
   refresh?: boolean;
 }
+
+/** `wallets funders` traces this many tracked wallets by default. */
+export const DEFAULT_FUNDERS_TOP = 10;
+/** Wall-clock budget for the RPC side of the funder trace (tx senders, hub check). */
+const FUNDERS_BUDGET_MS = 180_000;
 
 const SOLANA_SKIP = 'solana skipped: HELIUS_API_KEY not set';
 const BASE_ACTIVITY_SKIP = 'base: activity not measured (Base wallets stay unranked)';
@@ -603,5 +615,120 @@ export async function walletsShow(ctx: WalletsContext, flags: WalletsFlags): Pro
     });
     print(`  ${shortAddress(w.wallet, 6, 4)} hit: ${hits.join(', ')}`);
   }
+  return 0;
+}
+
+function rpcClientFor(app: AppConfig, chain: Chain, budget: Budget): RpcClient | undefined {
+  const table = app.rpc as unknown as Record<string, string[] | undefined>;
+  const endpoints = table[chain] ?? [];
+  if (endpoints.length === 0) return undefined;
+  return new RpcClient({ endpoints, transport: new HttpRpcTransport(), logger: silentLogger, timeoutMs: 15_000, rateLimitMs: 150, attempts: 2, budget });
+}
+
+async function realLookupFunders(app: AppConfig, chain: Chain, addresses: readonly string[], notes: string[]) {
+  const client = rpcClientFor(app, chain, new Budget(FUNDERS_BUDGET_MS));
+  return lookupFirstFunders({
+    app,
+    chain,
+    addresses,
+    notes,
+    ...(client
+      ? {
+          txSender: async (hash: string) => {
+            const tx = await client.call<{ from?: string } | null>('eth_getTransactionByHash', [hash]);
+            return tx?.from ? tx.from.toLowerCase() : undefined;
+          },
+        }
+      : {}),
+  });
+}
+
+async function realHubFunders(app: AppConfig, chain: Chain, funders: ReadonlyMap<string, string | undefined>): Promise<Set<string>> {
+  const budget = new Budget(FUNDERS_BUDGET_MS);
+  const client = rpcClientFor(app, chain, budget);
+  if (!client) return new Set();
+  return (await findHubFunders(client, funders, budget)) ?? new Set();
+}
+
+/**
+ * `wallets funders [--top N] [--wallet <addr>]`: are the top tracked wallets
+ * one operator? Traces who sent each wallet its first native funds, then who
+ * funded those funders (two hops), and groups wallets joined by a funder that
+ * is not a hub. Read-only: prints, writes nothing. About two Etherscan calls
+ * per address per hop. EVM wallets only, traced on the chain they rank on.
+ *
+ * One funder behind two "independent" crossover wallets means one actor
+ * counted twice; that is the 2024 pattern of an operator's wallets being
+ * tracked as separate smart money.
+ */
+export async function walletsFunders(ctx: WalletsContext, flags: WalletsFlags): Promise<number> {
+  const { store, print, app } = ctx;
+  let list = (await store.listTrackedWallets()).filter((w) => w.status === 'tracked' && isEvm(w.chain));
+  if (flags.wallet) {
+    const wanted = flags.wallet.split(',').map((a) => a.trim().toLowerCase()).filter(Boolean);
+    list = list.filter((w) => wanted.includes(w.wallet.toLowerCase()));
+  } else {
+    list = list.slice(0, flags.top ?? DEFAULT_FUNDERS_TOP);
+  }
+  if (list.length === 0) {
+    print('no tracked EVM wallets to trace: run `wallets rank`');
+    return 0;
+  }
+
+  const lookup = ctx.deps.lookupFunders ?? ((chain, addresses, notes) => realLookupFunders(app, chain, addresses, notes));
+  const hubsOf = ctx.deps.hubFunders ?? ((chain, funders) => realHubFunders(app, chain, funders));
+  const notes: string[] = [];
+  const byChain = new Map<Chain, string[]>();
+  for (const w of list) byChain.set(w.chain, [...(byChain.get(w.chain) ?? []), w.wallet.toLowerCase()]);
+
+  // edges: address -> its first funder, over both hops, every chain.
+  const edges = new Map<string, string | undefined>();
+  const hubs = new Set<string>();
+  for (const [chain, wallets] of byChain) {
+    const hop1 = await lookup(chain, wallets, notes);
+    for (const [a, f] of hop1) edges.set(a, f);
+    const next = [...new Set([...hop1.values()].filter((f): f is string => !!f && !edges.has(f)))];
+    const hop2 = next.length > 0 ? await lookup(chain, next, notes) : new Map<string, string | undefined>();
+    for (const [a, f] of hop2) edges.set(a, f);
+    for (const h of await hubsOf(chain, edges)) hubs.add(h);
+  }
+
+  const parent = new Map<string, string>();
+  const find = (a: string): string => {
+    let root = a;
+    while (parent.get(root) !== undefined && parent.get(root) !== root) root = parent.get(root)!;
+    parent.set(a, root);
+    return root;
+  };
+  for (const [a, f] of edges) if (f && f !== a && !hubs.has(f)) parent.set(find(a), find(f));
+
+  const describe = (a: string): string => {
+    if (!edges.has(a)) return 'not traced';
+    const f = edges.get(a);
+    if (!f) return 'no funder found';
+    const hop = hubs.has(f) ? `hub ${shortAddress(f, 6, 4)}` : shortAddress(f, 6, 4);
+    if (hubs.has(f) || !edges.has(f)) return hop;
+    const g = edges.get(f);
+    return `${hop} <- ${g ? (hubs.has(g) ? `hub ${shortAddress(g, 6, 4)}` : shortAddress(g, 6, 4)) : 'none'}`;
+  };
+
+  print(`funders for ${list.length} tracked wallet(s), two hops; hubs (exchanges, bridges, busy wallets) never link`);
+  list.forEach((w, i) => print(`  #${i + 1} ${shortAddress(w.wallet, 6, 4)} (score ${w.score.toFixed(2)}): ${describe(w.wallet.toLowerCase())}`));
+
+  const groups = new Map<string, number[]>();
+  list.forEach((w, i) => {
+    const root = find(w.wallet.toLowerCase());
+    groups.set(root, [...(groups.get(root) ?? []), i + 1]);
+  });
+  const shared = [...groups].filter(([, members]) => members.length >= 2);
+  if (shared.length === 0) {
+    print('no shared funder: no two of these wallets trace to one non-hub source');
+  } else {
+    for (const [root, members] of shared) {
+      print(`shared funder ${root}: wallets ${members.map((n) => `#${n}`).join(', ')} read as one operator, not independent picks`);
+    }
+  }
+  if (hubs.size > 0) print(`${hubs.size} hub funder(s) ignored: ${[...hubs].map((h) => shortAddress(h, 6, 4)).join(', ')}`);
+  for (const note of [...new Set(notes)]) print(`note: ${note}`);
   return 0;
 }
