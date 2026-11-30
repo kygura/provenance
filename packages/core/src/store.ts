@@ -35,6 +35,22 @@ export interface RunStats {
   outcomes?: OutcomeStats;
   /** Research routine (docs/research-routine.md). Absent when RESEARCH_MODE=api. */
   routine?: RoutineStats;
+  /** Fuzzy near-miss triage (docs/fuzzy-filter.md). Absent when no token was a near-miss. */
+  fuzzy?: FuzzyStats;
+}
+
+export interface FuzzyStats {
+  /** Tokens that missed the hard thresholds, but within the tolerance band. */
+  nearMiss: number;
+  /** Of those, how many were sent to the model (the rest were in cooldown, over the cap, or LLM work was off). */
+  triaged: number;
+  /** Triaged tokens the model kept: they joined the candidate list. */
+  kept: number;
+  costUsd: number;
+  /** Tokens the model explicitly rejected; not shown to it again until the cooldown passes. */
+  rejected?: string[];
+  /** Kept tokens that won a slot in this run. */
+  selected?: string[];
 }
 
 export interface RoutineStats {

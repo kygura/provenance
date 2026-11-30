@@ -129,3 +129,17 @@ export {
   type RoutineReportFile,
   type RoutineToken,
 } from './routine';
+export {
+  TRIAGE_PROMPT_VERSION,
+  TRIAGE_SYSTEM_PROMPT,
+  TRIAGE_TOOL_NAME,
+  buildTriagePrompt,
+  parseTriage,
+  triageNearMisses,
+  triageSchema,
+  triageTool,
+  type TriageCandidate,
+  type TriageDecision,
+  type TriageOptions,
+  type TriageResult,
+} from './triage';

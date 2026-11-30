@@ -31,6 +31,17 @@ export interface PipelineConfig {
    * 0 turns it off.
    */
   maxMarketCapUsd: number;
+  /**
+   * Fuzzy band around the liquidity, volume and market-cap-drop thresholds, as
+   * a fraction (0.4 = 40%). A token that misses only those, and by less than
+   * this, is a near-miss: a cheap model call decides on its narrative whether
+   * it still gets a slot (docs/fuzzy-filter.md). 0 turns the band off.
+   */
+  fuzzyTolerance: number;
+  /** Most near-misses sent to the narrative triage call per run. */
+  triageMaxTokens: number;
+  /** A near-miss the triage rejected is not shown to the model again for this long. */
+  triageCooldownHours: number;
   /** Skip re-running the LLM on a token analysed within this window. */
   reanalyseAfterHours: number;
   /** Alert when the composite score is at or above this. */
@@ -581,6 +592,9 @@ export function loadConfig(raw: Record<string, string | undefined> = process.env
       minVolume24hUsd: num(env.MIN_VOLUME_24H_USD, 100_000),
       minPoolAgeHours: num(env.MIN_POOL_AGE_HOURS, 2),
       maxMarketCapUsd: num(env.MAX_MARKET_CAP_USD, 30_000_000),
+      fuzzyTolerance: Math.max(0, num(env.FUZZY_TOLERANCE, 0.4)),
+      triageMaxTokens: Math.max(0, Math.trunc(num(env.TRIAGE_MAX_TOKENS, 20))),
+      triageCooldownHours: Math.max(0, num(env.TRIAGE_COOLDOWN_HOURS, 2)),
       reanalyseAfterHours: num(env.REANALYSE_AFTER_HOURS, 72),
       alertScoreThreshold: num(env.ALERT_SCORE_THRESHOLD, 70),
       dryRun: bool(env.DRY_RUN, false),

@@ -40,7 +40,14 @@ import type {
 } from '@provenance/core';
 import { createLogger } from '@provenance/core';
 import type { RoutineConfig } from '@provenance/core';
-import type { FireResult, RoutineLoad, RoutinePayload, RoutineToken } from '@provenance/research';
+import type {
+  FireResult,
+  RoutineLoad,
+  RoutinePayload,
+  RoutineToken,
+  TriageCandidate,
+  TriageResult,
+} from '@provenance/research';
 import { createPairFetcher, type PairFetcher } from './outcomes';
 
 export interface DiscoveryResult {
@@ -51,6 +58,8 @@ export interface DiscoveryResult {
 export interface FilterResult {
   kept: TokenSnapshot[];
   dropped: { tokenId: string; reason: string }[];
+  /** Missed only liquidity, volume or the market-cap hard drop, within the fuzzy band. Absent = none. */
+  nearMiss?: { snapshot: TokenSnapshot; reasons: string[] }[];
 }
 
 /** Everything the worker borrows from its sibling packages, in one injectable object. */
@@ -81,6 +90,11 @@ export interface PipelineDeps {
   routineToken?(snapshot: TokenSnapshot, chain: ChainAnalysis | undefined): RoutineToken;
   routinePayloadText?(payload: RoutinePayload): { text: string; sent: string[]; dropped: string[] };
   fireRoutine?(config: RoutineConfig, text: string): Promise<FireResult>;
+  /**
+   * Narrative triage of near-miss tokens (docs/fuzzy-filter.md): one batched
+   * call. Optional: a harness without it drops every near-miss.
+   */
+  triageNearMisses?(app: AppConfig, logger: Logger, candidates: readonly TriageCandidate[]): Promise<TriageResult>;
 
   // @provenance/store
   createStore(app: AppConfig): ProvenanceStore;
@@ -142,6 +156,7 @@ type ResearchModule = Pick<
   | 'routineToken'
   | 'routinePayloadText'
   | 'fireRoutine'
+  | 'triageNearMisses'
 > & {
   PROMPT_VERSION?: string;
 };
@@ -210,6 +225,7 @@ export async function loadRuntimeDeps(): Promise<PipelineDeps> {
     routineToken: research.routineToken,
     routinePayloadText: research.routinePayloadText,
     fireRoutine: research.fireRoutine,
+    triageNearMisses: research.triageNearMisses,
     createStore: store.createStore,
     seedDemoData: store.seedDemoData,
     createPairFetcher,

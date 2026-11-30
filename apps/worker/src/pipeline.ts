@@ -20,6 +20,7 @@ import {
   type AppConfig,
   type ChainAnalysis,
   type DeliveryResult,
+  type FuzzyStats,
   type Logger,
   type ProvenanceReport,
   type ProvenanceResearcher,
@@ -250,15 +251,35 @@ export async function runPipeline(
       log.debug('dropped by filter', { tokenId: drop.tokenId, reason: drop.reason });
     }
 
-    const triaged = deferAboveSoftCap(resolved.triageOrder(filtered.kept), app.pipeline.maxMarketCapUsd);
+    // ---- Fuzzy band: near-misses the model vouches for join the candidates ---
+    // After the launch lane, so the budget it spent is already on the books.
+    const fuzzyKept = await triageNearMisses(filtered.nearMiss ?? [], {
+      app,
+      store,
+      deps: resolved,
+      log: log.child('fuzzy'),
+      budget,
+      stats,
+      runId: id,
+      skipLlm: options.skipLlm === true,
+    });
+    const candidates = [...filtered.kept, ...fuzzyKept];
+
+    const triaged = deferAboveSoftCap(resolved.triageOrder(candidates), app.pipeline.maxMarketCapUsd);
     // With chains configured, they take turns at the cap, CHAIN_PRIORITY
     // first; otherwise the cross-source sort decides alone.
     const cap = Math.max(0, app.pipeline.maxTokensPerRun);
     selected = app.pipeline.chains.length > 1 ? selectByChain(triaged, cap, CHAIN_PRIORITY) : triaged.slice(0, cap);
+    if (stats.fuzzy && fuzzyKept.length > 0) {
+      const kept = new Set(fuzzyKept.map((s) => s.tokenId));
+      stats.fuzzy.selected = selected.filter((s) => kept.has(s.tokenId)).map((s) => s.tokenId);
+      for (const tokenId of stats.fuzzy.selected) log.info('fuzzy near-miss selected', { tokenId });
+    }
     log.info('discovery complete', {
       entries: discovery.entries.length,
       merged: snapshots.length,
       kept: filtered.kept.length,
+      fuzzyKept: fuzzyKept.length,
       selected: selected.length,
     });
 
@@ -509,6 +530,95 @@ export async function runPipeline(
   };
   if (fatal) record.error = fatal;
   return record;
+}
+
+interface FuzzyContext {
+  app: AppConfig;
+  store: ProvenanceStore;
+  deps: PipelineDeps;
+  log: Logger;
+  budget: LlmBudget;
+  stats: RunStats;
+  runId: string;
+  skipLlm: boolean;
+}
+
+/** Source tag for a failed triage call in `stats.sourceErrors`. */
+export const TRIAGE_SOURCE = 'triage';
+
+/**
+ * Asks the model which near-misses have a narrative worth a slot, and returns
+ * the ones it kept. Fails closed: with no LLM work (`--no-llm`, an exhausted
+ * budget, no triage dep, a tolerance of 0) every near-miss stays dropped, and
+ * a failed call keeps none. Rejections are recorded in `stats.fuzzy.rejected`
+ * so the next runs inside the cooldown skip them without a call.
+ */
+async function triageNearMisses(
+  nearMiss: readonly { snapshot: TokenSnapshot; reasons: string[] }[],
+  ctx: FuzzyContext,
+): Promise<TokenSnapshot[]> {
+  if (nearMiss.length === 0) return [];
+  const { app, deps, log, budget, stats } = ctx;
+  const fuzzy: FuzzyStats = { nearMiss: nearMiss.length, triaged: 0, kept: 0, costUsd: 0, rejected: [] };
+  stats.fuzzy = fuzzy;
+  log.info('near-misses found', { count: nearMiss.length });
+
+  if (ctx.skipLlm || budget.exhausted || !deps.triageNearMisses) {
+    log.debug('near-misses dropped: no LLM triage available', {
+      reason: ctx.skipLlm ? 'llm disabled' : budget.exhausted ? 'budget exhausted' : 'no triage dep',
+    });
+    return [];
+  }
+
+  // Not shown again while a recent run's rejection still stands.
+  let cooling = new Set<string>();
+  try {
+    cooling = recentRejections(await ctx.store.listRuns(DAILY_SPEND_RUN_LIMIT), ctx.runId, app.pipeline.triageCooldownHours);
+  } catch (error) {
+    log.warn('could not read earlier rejections; triaging every near-miss', { error: errorMessage(error) });
+  }
+  const fresh = nearMiss.filter((n) => !cooling.has(n.snapshot.tokenId));
+  if (fresh.length < nearMiss.length) log.info('near-misses in cooldown skipped', { count: nearMiss.length - fresh.length });
+  if (fresh.length === 0) return [];
+
+  // Best candidates first, so the cap drops the least promising.
+  const bySnapshot = new Map(fresh.map((n) => [n.snapshot.tokenId, n]));
+  const ordered = deps.triageOrder(fresh.map((n) => n.snapshot)).map((s) => bySnapshot.get(s.tokenId)!);
+  const result = await deps.triageNearMisses(app, log, ordered);
+  if (!result.called) return [];
+
+  fuzzy.triaged = result.sent.length;
+  fuzzy.costUsd = Number(result.costUsd.toFixed(6));
+  spend(budget, result.costUsd, stats.sourceErrors, log);
+  stats.llmCostUsd = Number(budget.spent.toFixed(6));
+  if (result.failed !== undefined) {
+    llmFailed(budget, TRIAGE_SOURCE, result.failed, stats.sourceErrors, log);
+    return [];
+  }
+
+  const decided = new Map(result.decisions.map((d) => [d.tokenId, d]));
+  const keptSnapshots: TokenSnapshot[] = [];
+  for (const sentId of result.sent) {
+    const decision = decided.get(sentId);
+    if (!decision) continue; // Unanswered: not kept, and not rejected either, so it is asked again.
+    log.debug('triage decision', { tokenId: sentId, keep: decision.keep, reason: decision.reason });
+    if (decision.keep) keptSnapshots.push(bySnapshot.get(sentId)!.snapshot);
+    else fuzzy.rejected!.push(sentId);
+  }
+  fuzzy.kept = keptSnapshots.length;
+  return keptSnapshots;
+}
+
+/** Tokens rejected by the triage of any other run that started within `cooldownHours`. */
+export function recentRejections(runs: readonly RunRecord[], excludeId: string, cooldownHours: number, nowMs = Date.now()): Set<string> {
+  const rejected = new Set<string>();
+  if (cooldownHours <= 0) return rejected;
+  const since = nowMs - cooldownHours * 3_600_000;
+  for (const run of runs) {
+    if (run.id === excludeId || Date.parse(run.startedAt) < since) continue;
+    for (const tokenId of run.stats.fuzzy?.rejected ?? []) rejected.add(tokenId);
+  }
+  return rejected;
 }
 
 /**

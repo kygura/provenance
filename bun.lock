@@ -15,6 +15,7 @@
       "dependencies": {
         "@libsql/client": "^0.15.0",
         "@provenance/core": "workspace:*",
+        "@provenance/sources": "workspace:*",
         "@provenance/store": "workspace:*",
         "next": "^15.5.4",
         "react": "^19.1.0",
