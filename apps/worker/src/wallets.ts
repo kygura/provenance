@@ -187,7 +187,9 @@ export async function walletsImport(ctx: WalletsContext, file: string | undefine
       skipped += 1;
       continue;
     }
-    if (found.symbol.toLowerCase() !== symbol.toLowerCase()) {
+    // DexScreener writes some tickers with a cashtag ("$WIF", "$michi").
+    const bare = (s: string) => s.trim().replace(/^\$/, '').toLowerCase();
+    if (bare(found.symbol) !== bare(symbol)) {
       ctx.print(`skip ${symbol} ${chain}:${shortAddress(address, 6, 4)}: DexScreener says that address is ${found.symbol}`);
       skipped += 1;
       continue;
