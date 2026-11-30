@@ -2,11 +2,11 @@ import { describe, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { silentLogger, type RunRecord } from '@provenance/core';
+import { loadConfig, silentLogger, type RunRecord } from '@provenance/core';
 import { loadRoutineReport, routinePayloadText, routineToken, type FireResult } from '@provenance/research';
 import { runPipeline } from './pipeline';
 import { lastDispatches, routineAction } from './routine';
-import { FakeStore, makeConfig, makeHarness, makeSnapshot } from './test-fakes';
+import { FakeStore, makeConfig, makeHarness, makeLaunchSnapshot, makeSnapshot } from './test-fakes';
 
 const RUN = 'run_routine';
 
@@ -163,5 +163,106 @@ describe('runPipeline with the research routine', () => {
     const record = await runPipeline(makeConfig(), silentLogger, harness.deps, { runId: RUN });
     expect(record.stats.routine).toBeUndefined();
     expect(harness.researchCalls.sort()).toEqual(['solana:aaa', 'solana:bbb']);
+  });
+});
+
+describe('RESEARCH_MODE resolution', () => {
+  const trigger = { ROUTINE_TRIGGER_URL: 'https://example.test/fire', ROUTINE_TRIGGER_TOKEN: 't' };
+
+  test('unset, blank or unknown means routine-then-api once the trigger exists', () => {
+    for (const mode of [undefined, '', '  ', 'bogus']) {
+      expect(loadConfig({ ...trigger, RESEARCH_MODE: mode }).routine.mode).toBe('routine-then-api');
+    }
+    expect(loadConfig({ ...trigger, RESEARCH_MODE: 'routine' }).routine.mode).toBe('routine');
+  });
+
+  test('without the URL or the token it is api, and says what was asked for', () => {
+    expect(loadConfig({}).routine).toMatchObject({ mode: 'api', requestedMode: 'routine-then-api' });
+    expect(loadConfig({ ROUTINE_TRIGGER_URL: 'https://example.test/fire' }).routine.mode).toBe('api');
+    expect(loadConfig({ ROUTINE_TRIGGER_TOKEN: 't', RESEARCH_MODE: 'routine' }).routine.mode).toBe('api');
+  });
+
+  test('an explicit api stays api even with the trigger set', () => {
+    expect(loadConfig({ ...trigger, RESEARCH_MODE: 'api' }).routine).toMatchObject({ mode: 'api', requestedMode: 'api' });
+  });
+});
+
+describe('the launch lane with the research routine', () => {
+  function launchSetup(mode: 'api' | 'routine' | 'routine-then-api', store = new FakeStore(), ids = ['ethereum:0xlaunch']) {
+    const { harness, app, fired } = setup(mode === 'api' ? 'routine' : mode, {}, store);
+    const launches = makeHarness({
+      store,
+      snapshots: ids.map((id) => makeLaunchSnapshot(id, { metrics: { liquidityUsd: 60_000 } })),
+    });
+    launches.deps.loadRoutineReport = harness.deps.loadRoutineReport;
+    launches.deps.routineToken = harness.deps.routineToken;
+    launches.deps.routinePayloadText = harness.deps.routinePayloadText;
+    launches.deps.fireRoutine = harness.deps.fireRoutine;
+    return { harness: launches, app: mode === 'api' ? makeConfig() : app, fired };
+  }
+
+  test('an anchored launch is sent to the routine, not researched inline; the fast check still runs', async () => {
+    const { harness, app, fired } = launchSetup('routine-then-api');
+    const record = await runPipeline(app, silentLogger, harness.deps, { runId: RUN, concurrency: 1 });
+
+    expect(harness.stages).toContain('anchor:ethereum:0xlaunch');
+    expect(harness.researchCalls).toEqual([]);
+    const entry = harness.store.watch.get('ethereum:0xlaunch');
+    expect(entry?.status).toBe('active');
+    expect(entry?.researched).toBeUndefined();
+    expect(record.stats.launches).toMatchObject({ catalogued: 1, researched: 0 });
+    expect(fired).toHaveLength(1);
+    expect(fired[0]).toContain('ethereum:0xlaunch');
+    expect(record.stats.routine).toMatchObject({ dispatched: ['ethereum:0xlaunch'], dispatchOk: true });
+  });
+
+  test('a launch already in flight is not sent again', async () => {
+    const store = new FakeStore();
+    const first = launchSetup('routine', store);
+    await runPipeline(first.app, silentLogger, first.harness.deps, { runId: 'l1' });
+    // Same token surfacing as a new launch on a later run, inside the grace window.
+    store.watch.clear();
+    const second = launchSetup('routine', store);
+    const record = await runPipeline(second.app, silentLogger, second.harness.deps, { runId: 'l2' });
+    expect(second.fired).toHaveLength(0);
+    expect(record.stats.routine?.dispatched).toEqual([]);
+    expect(second.harness.researchCalls).toEqual([]);
+  });
+
+  test('an anchored launch whose dispatch never delivered falls back to inline API research', async () => {
+    const store = new FakeStore();
+    const first = launchSetup('routine-then-api', store);
+    first.harness.deps.fireRoutine = async () => ({ ok: false, status: 503, error: 'HTTP 503' });
+    await runPipeline(first.app, silentLogger, first.harness.deps, { runId: 'l1' });
+    store.watch.clear();
+    const second = launchSetup('routine-then-api', store);
+    const record = await runPipeline(second.app, silentLogger, second.harness.deps, { runId: 'l2' });
+    expect(second.harness.researchCalls).toEqual(['ethereum:0xlaunch']);
+    expect(record.stats.launches?.researched).toBe(1);
+    expect(record.stats.routine?.fellBack).toBe(1);
+  });
+
+  test('in api mode an anchored launch is still researched inline and nothing fires', async () => {
+    const { harness, app, fired } = launchSetup('api');
+    const record = await runPipeline(app, silentLogger, harness.deps, { runId: RUN, concurrency: 1 });
+    expect(harness.researchCalls).toEqual(['ethereum:0xlaunch']);
+    expect(harness.store.watch.get('ethereum:0xlaunch')?.researched).toBe(true);
+    expect(record.stats.routine).toBeUndefined();
+    expect(fired).toHaveLength(0);
+  });
+
+  test('a launches-only run fires once, for every anchored launch', async () => {
+    const { harness, app, fired } = launchSetup('routine', new FakeStore(), ['ethereum:0xa', 'ethereum:0xb']);
+    const record = await runPipeline(app, silentLogger, harness.deps, { runId: RUN, lane: 'launches', concurrency: 1 });
+    expect(fired).toHaveLength(1);
+    expect(fired[0]).toContain('ethereum:0xa');
+    expect(fired[0]).toContain('ethereum:0xb');
+    expect(record.stats.routine?.dispatched.sort()).toEqual(['ethereum:0xa', 'ethereum:0xb']);
+  });
+
+  test('--no-llm judges no launch, so nothing is queued or fired', async () => {
+    const { harness, app, fired } = launchSetup('routine');
+    await runPipeline(app, silentLogger, harness.deps, { runId: RUN, skipLlm: true });
+    expect(fired).toHaveLength(0);
   });
 });

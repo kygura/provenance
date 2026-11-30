@@ -4,7 +4,7 @@
  * token to the routine, and the API fallback.
  */
 import { hoursBetween, type RoutineConfig, type RoutineStats, type RunRecord } from '@provenance/core';
-import type { RoutineLoad } from '@provenance/research';
+import type { RoutineLoad, RoutineToken } from '@provenance/research';
 
 export const ROUTINE_SOURCE = 'routine';
 
@@ -15,6 +15,17 @@ export interface DispatchRecord {
 
 /** `use` the file · `skip`: the routine judged it not worth a report · `wait` for the file · `dispatch` it · `api` fallback. */
 export type RoutineAction = 'use' | 'skip' | 'wait' | 'dispatch' | 'api';
+
+/**
+ * What both lanes share for one run: the stats being recorded, the tokens
+ * waiting for the single trigger, and what earlier runs already sent. The full
+ * lane and the launch lane push into the same list so a run fires once.
+ */
+export interface RoutineBatch {
+  stats: RoutineStats;
+  toDispatch: RoutineToken[];
+  dispatches: ReadonlyMap<string, DispatchRecord>;
+}
 
 export function emptyRoutineStats(): RoutineStats {
   return { loaded: 0, skipped: 0, waiting: 0, fellBack: 0, invalid: 0, dispatched: [] };

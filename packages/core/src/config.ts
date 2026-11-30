@@ -357,12 +357,17 @@ export interface ScoringConfig {
  */
 export interface RoutineConfig {
   /**
-   * `api` (default): the existing API research, routine off.
+   * The effective mode. RESEARCH_MODE unset means `routine-then-api`, but a
+   * deploy without the trigger URL and token resolves to `api`, so it behaves
+   * exactly as before the routine existed.
+   * `api`: the existing API research, routine off.
    * `routine`: never pay for research; tokens without a file score market-only.
    * `routine-then-api`: API research only when the routine did not deliver:
    * its trigger failed, or `graceHours` passed with no file.
    */
   mode: 'api' | 'routine' | 'routine-then-api';
+  /** What RESEARCH_MODE asked for, before the missing-trigger downgrade; the pipeline logs the gap. */
+  requestedMode?: 'api' | 'routine' | 'routine-then-api';
   /** The routine's fire URL: https://api.anthropic.com/v1/claude_code/routines/<id>/fire */
   triggerUrl?: string;
   /** The routine's own bearer token (not an API key). */
@@ -413,9 +418,18 @@ function num(value: string | undefined, fallback: number): number {
   return Number.isFinite(parsed) ? parsed : fallback;
 }
 
-function routineMode(value: string | undefined): RoutineConfig['mode'] {
+/**
+ * RESEARCH_MODE as requested: only an explicit `api` (or `routine`) departs
+ * from the default, so a typo lands on the default rather than silently on api.
+ */
+function requestedRoutineMode(value: string | undefined): RoutineConfig['mode'] {
   const mode = value?.trim().toLowerCase();
-  return mode === 'routine' || mode === 'routine-then-api' ? mode : 'api';
+  return mode === 'api' || mode === 'routine' ? mode : 'routine-then-api';
+}
+
+/** Routine modes need somewhere to send tokens; without the trigger the routine is off. */
+function routineMode(requested: RoutineConfig['mode'], hasTrigger: boolean): RoutineConfig['mode'] {
+  return hasTrigger ? requested : 'api';
 }
 
 function bool(value: string | undefined, fallback: boolean): boolean {
@@ -679,7 +693,8 @@ export function loadConfig(raw: Record<string, string | undefined> = process.env
       calibrationMinRows: num(env.CALIBRATION_MIN_ROWS, 200),
     },
     routine: {
-      mode: routineMode(env.RESEARCH_MODE),
+      mode: routineMode(requestedRoutineMode(env.RESEARCH_MODE), Boolean(env.ROUTINE_TRIGGER_URL && env.ROUTINE_TRIGGER_TOKEN)),
+      requestedMode: requestedRoutineMode(env.RESEARCH_MODE),
       triggerUrl: env.ROUTINE_TRIGGER_URL || undefined,
       triggerToken: env.ROUTINE_TRIGGER_TOKEN || undefined,
       reportsDir: env.ROUTINE_REPORTS_DIR || 'research/reports',

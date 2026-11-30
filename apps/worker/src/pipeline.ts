@@ -49,7 +49,7 @@ import {
   sweepDormant,
 } from './launch-lane';
 import { OUTCOMES_SOURCE, collectOutcomes } from './outcomes';
-import { ROUTINE_SOURCE, type DispatchRecord, emptyRoutineStats, lastDispatches, routineAction } from './routine';
+import { ROUTINE_SOURCE, type DispatchRecord, type RoutineBatch, emptyRoutineStats, lastDispatches, routineAction } from './routine';
 import { collectSocial, emptySocialStats, isSocialSource, reconcileSocial } from './social';
 
 export interface RunOptions {
@@ -191,6 +191,30 @@ export async function runPipeline(
       cachePut: (key, url, content) => store.putCachedEvidence(key, url, content),
     };
 
+    // ---- Research routine (docs/research-routine.md) -------------------------
+    // Set up before the launch lane: both lanes add to one dispatch list, and
+    // the single trigger fires after both. `app.routine.mode` is already
+    // effective (api when the trigger secrets are missing).
+    if (app.routine.mode === 'api' && app.routine.requestedMode && app.routine.requestedMode !== 'api') {
+      log.info('research routine off: ROUTINE_TRIGGER_URL or ROUTINE_TRIGGER_TOKEN is not set; researching through the API', {
+        requested: app.routine.requestedMode,
+      });
+    }
+    const routineOn =
+      app.routine.mode !== 'api' && resolved.loadRoutineReport !== undefined && resolved.routineToken !== undefined;
+    const routineStats = routineOn ? emptyRoutineStats() : undefined;
+    if (routineStats) stats.routine = routineStats;
+    const toDispatch: RoutineToken[] = [];
+    let dispatches = new Map<string, DispatchRecord>();
+    if (routineOn) {
+      try {
+        dispatches = lastDispatches(await store.listRuns(DAILY_SPEND_RUN_LIMIT), id);
+      } catch (error) {
+        log.warn('could not read earlier dispatches; treating every token as new', { error: errorMessage(error) });
+      }
+    }
+    const routineBatch: RoutineBatch | undefined = routineStats ? { stats: routineStats, toDispatch, dispatches } : undefined;
+
     // ---- Launch lane: first, so the verdict at launch gets the budget first ---
     // The point of the project is judging a meme before its token trends, not
     // after; trending research only gets what the launch lane leaves.
@@ -210,6 +234,7 @@ export async function runPipeline(
             concurrency,
             analyzerCtx,
             researchCtx,
+            routine: routineBatch,
           })),
         );
       } catch (error) {
@@ -240,26 +265,6 @@ export async function runPipeline(
     // Persisted up front: a crash during analysis still leaves a readable run.
     for (const snapshot of selected) {
       await store.saveSnapshot(id, snapshot);
-    }
-
-    // ---- Research routine (docs/research-routine.md) -------------------------
-    // Off unless RESEARCH_MODE says otherwise, and only on the full lane: the
-    // launch lane needs its anchor verdict inside the run.
-    const routineOn =
-      app.routine.mode !== 'api' &&
-      stats.lane === 'full' &&
-      resolved.loadRoutineReport !== undefined &&
-      resolved.routineToken !== undefined;
-    const routineStats = routineOn ? emptyRoutineStats() : undefined;
-    if (routineStats) stats.routine = routineStats;
-    const toDispatch: RoutineToken[] = [];
-    let dispatches = new Map<string, DispatchRecord>();
-    if (routineOn) {
-      try {
-        dispatches = lastDispatches(await store.listRuns(DAILY_SPEND_RUN_LIMIT), id);
-      } catch (error) {
-        log.warn('could not read earlier dispatches; treating every token as new', { error: errorMessage(error) });
-      }
     }
 
     // ---- Stage 3-5: per-token treatment, bounded and budgeted ----------------
@@ -388,8 +393,9 @@ export async function runPipeline(
       }
     });
 
-    // One trigger per run, for every token still without a report. Not on
-    // --no-llm or a dry run: firing starts a real session.
+    // One trigger per run, for every token still without a report, from either
+    // lane (a launches-only run fires too). Not on --no-llm or a dry run:
+    // firing starts a real session.
     if (routineStats && toDispatch.length > 0) {
       if (options.skipLlm || app.pipeline.dryRun) {
         log.info('routine dispatch skipped', { tokens: toDispatch.length, reason: options.skipLlm ? 'llm disabled' : 'dry run' });

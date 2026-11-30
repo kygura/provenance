@@ -8,12 +8,18 @@ checks them with the same validator the API path uses, and saves them to Turso
 like any other report. The dashboard, the brief, scoring and calibration see no
 difference.
 
-The launch lane is not part of this. Its anchor check has to answer inside the
-30-minute run, so it stays on the API.
+The launch lane's fast anchor check has to answer inside the 30-minute run, so
+it stays on the API; only its deep research goes to the routine (see "The launch
+lane" below).
 
 ## Modes
 
-`RESEARCH_MODE` (repo variable), default `api`:
+`RESEARCH_MODE` (repo variable) defaults to `routine-then-api` once
+`ROUTINE_TRIGGER_URL` and `ROUTINE_TRIGGER_TOKEN` exist. Without both secrets the
+effective mode is `api`, whatever the variable says: a deploy that never set the
+routine up behaves as before, with no routine stats and no errors. The run logs
+one info line when a routine mode was requested but the trigger is missing. Set
+`RESEARCH_MODE=api` to keep the API with the secrets in place.
 
 | Mode | Token with no fresh report |
 |---|---|
@@ -44,11 +50,32 @@ fellBack, invalid, dispatched, dispatchOk, sessionUrl). The next run reads
    branch). By default a routine pushes to `claude/*` branches; the prompt below
    tells it to push to `main`, which works unless a GitHub rule blocks it. If
    you'd rather review, let it open PRs instead, and reports land when you merge.
-5. Set `RESEARCH_MODE=routine-then-api` (or `routine`) as a repo variable.
+5. Nothing more for `routine-then-api`: it is the default once step 2's secrets
+   exist. Set `RESEARCH_MODE=routine` to never fall back to the API, or `api` to
+   turn the routine off without removing the secrets.
 
 Limits (research preview, may change): 30 fires per hour per routine, 100 API
 fires per hour per account, `text` up to 65,536 characters. A full run fires at
 most once. Runs draw on subscription usage.
+
+## The launch lane
+
+The launch lane's fast anchor check (`LLM_TRIAGE_MODEL`, a few searches) stays on
+the API and still answers inside the run, so the watchlist verdict is as early as
+before. When the routine is active, the deep research of an anchored launch
+(`LAUNCHES_RESEARCH_ANCHORED`) is no longer run inline: the token joins the same
+batch as the full lane's, and the run fires one trigger after both lanes, so a
+`--lane launches` run can fire too. The same rules apply as for the full lane: a
+token already sent inside the grace window, or with a fresh report or skip file,
+is not sent again, and `routine-then-api` researches inline on the API when an
+earlier dispatch failed or timed out.
+
+Two consequences. The watch entry keeps the fast verdict and `researched` stays
+false; a deep verdict can no longer overturn it inside the run. And the routine's
+file is not loaded into the watchlist: the full lane loads it when the token
+trends, like any other. A launch whose fire fails is not retried by the launch
+lane (it is already on the watchlist); it is researched when it trends.
+`stats.routine.dispatched` includes the launches sent.
 
 ## The routine's prompt
 

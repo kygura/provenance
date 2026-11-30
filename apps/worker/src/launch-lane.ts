@@ -7,7 +7,8 @@
  * to trend before asking is backwards: by then the question has been answered
  * by the market. So every launch that clears the hard gate gets the fast
  * anchor check, an anchored launch gets the full provenance research straight
- * away, and trending lists become the outcome recorded against a verdict that
+ * away (or, with the research routine on, is queued for it: the fast verdict
+ * stands and the report is used when the token trends), and trending lists become the outcome recorded against a verdict that
  * came first.
  *
  * Three steps, called from `runPipeline`:
@@ -45,6 +46,7 @@ import {
   nowIso,
 } from '@provenance/core';
 import type { PipelineDeps } from './deps';
+import { ROUTINE_SOURCE, type RoutineBatch, routineAction } from './routine';
 
 /** Shared with the trending lane so both draw on one per-run ceiling. */
 export interface LlmBudget {
@@ -192,6 +194,12 @@ export interface LaunchLaneContext {
   concurrency: number;
   analyzerCtx: AnalyzerContext;
   researchCtx: ResearchContext;
+  /**
+   * Set when the research routine is active (docs/research-routine.md). The
+   * fast anchor check still answers inside the run; the deep research of an
+   * anchored launch is queued here for the run's single trigger instead.
+   */
+  routine?: RoutineBatch;
 }
 
 /**
@@ -272,9 +280,37 @@ export async function runLaunchLane(launches: TokenSnapshot[], ctx: LaunchLaneCo
       });
       const anchored = fast.verdict === 'anchored' && fast.confidence !== 'low';
 
-      // ---- full research, now, for an anchored meme ------------------------------
+      // ---- full research for an anchored meme --------------------------------
+      // Inline on the API, or queued for the routine. A routine's answer lands
+      // in a file after this run, so it cannot overturn the fast verdict here;
+      // the full lane loads it when the token trends.
       let report: ProvenanceReport | undefined;
-      if (anchored && app.launches.researchAnchored && !ctx.budget.exhausted) {
+      const wantsResearch = anchored && app.launches.researchAnchored;
+      let inlineResearch = wantsResearch && !ctx.budget.exhausted;
+      // The routine costs no API budget, so a spent ceiling doesn't stop the dispatch.
+      if (wantsResearch && ctx.routine && deps.loadRoutineReport && deps.routineToken) {
+        const load = deps.loadRoutineReport(app.routine.reportsDir, snapshot, {
+          maxAgeHours: app.pipeline.reanalyseAfterHours,
+        });
+        if (load.kind === 'invalid') {
+          ctx.routine.stats.invalid += 1;
+          ctx.sourceErrors.push({
+            source: ROUTINE_SOURCE,
+            error: `${snapshot.tokenId}: ${load.issues.slice(0, 2).join('; ')}`,
+          });
+        }
+        const action = routineAction(load, ctx.routine.dispatches.get(snapshot.tokenId), app.routine);
+        // use/skip/wait: the routine already has this token, nothing to send or pay for.
+        inlineResearch = action === 'api' && !ctx.budget.exhausted;
+        if (action === 'dispatch') {
+          ctx.routine.toDispatch.push(deps.routineToken(snapshot, chain));
+          tokenLog.info('deep research sent to the routine; keeping the fast verdict');
+        } else if (action === 'api') {
+          ctx.routine.stats.fellBack += 1;
+          tokenLog.info('routine did not deliver; researching through the API');
+        }
+      }
+      if (inlineResearch) {
         try {
           researcher ??= deps.createResearcher(app, log);
           const evidence = await deps.collectEvidence(snapshot, ctx.researchCtx);
