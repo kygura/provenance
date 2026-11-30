@@ -1,0 +1,629 @@
+/**
+ * Wallet history for the smart-money list (docs/wallets.md): who bought a
+ * winner early, who holds it now, and how many tokens a wallet bought in all.
+ *
+ * Manual backfill only. Nothing in the scheduled pipeline imports this file;
+ * `cli.ts wallets` does, and it spends real explorer and RPC quota (Etherscan
+ * V2, Helius). So every fetcher is bounded: a page cap, a rate limit, a
+ * timeout.
+ *
+ * Every function here never throws. A failure (no key, a refused plan, a bad
+ * page) becomes a note and a partial or empty result, because "we could not
+ * read it" must not read as "nobody bought". Notes never carry an API key:
+ * they are printed and may be pasted into an issue.
+ */
+import { RateLimiter, silentLogger, tokenId as makeTokenId, type Chain, type WalletActivity, type WalletPosition } from '@provenance/core';
+import { isZeroAddress } from './abi';
+import { ETHERSCAN_CHAIN_IDS, ETHERSCAN_V2_URL } from './explorer';
+import { isEvmBurnAddress, labelIsExcluded, lookupEvmAddress, lookupSolanaAddress } from './labels';
+import { HttpRpcTransport, RpcClient, describe, type RpcTransport } from './rpc';
+import { bucketByOwner, resolveOwners, safeBigInt, type LargestAccount } from './solana';
+
+export const HELIUS_RPC_URL = 'https://mainnet.helius-rpc.com/';
+/** Etherscan returns at most this many rows per page. */
+export const ETHERSCAN_PAGE_SIZE = 1000;
+/** Transactions per `getTransactionsForAddress` page when reading a mint's first buyers. */
+export const HELIUS_BUYER_PAGE_LIMIT = 100;
+/** Transactions per page when counting what a wallet traded; the method allows up to 1000 in `full` mode. */
+export const HELIUS_ACTIVITY_PAGE_LIMIT = 1000;
+/**
+ * `maxSupportedTransactionVersion` for `getTransactionsForAddress`. Without it
+ * only legacy transactions come back, which would hide every Jupiter route
+ * (v0). Helius documents 1 as "legacy, v0 and v1".
+ */
+export const HELIUS_MAX_TX_VERSION = 1;
+
+export interface HistoryOptions {
+  /** Receives the reason whenever a result is partial or empty. */
+  notes: string[];
+  fetchImpl?: typeof fetch;
+  /** Minimum gap between calls to one host. Etherscan free tier allows 5/s. */
+  rateLimitMs?: number;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+/** What an early-buyer read returns: the positions and the first trade's time. */
+export interface BuyerHistory {
+  positions: WalletPosition[];
+  launchedAt?: string;
+}
+
+/** Keeps a key out of notes. Also masks the URL-encoded spelling. */
+function redact(text: string, key: string): string {
+  if (!key) return text;
+  return text.split(key).join('<redacted>').split(encodeURIComponent(key)).join('<redacted>');
+}
+
+function errorText(error: unknown, key: string): string {
+  return redact(error instanceof Error ? error.message : String(error), key).slice(0, 240);
+}
+
+const LIMITERS = new Map<string, RateLimiter>();
+
+/** One limiter per host and gap, shared process-wide like the explorer's. */
+function limiterFor(host: string, gapMs: number): RateLimiter {
+  const id = `${host}|${gapMs}`;
+  let limiter = LIMITERS.get(id);
+  if (!limiter) {
+    limiter = new RateLimiter(gapMs);
+    LIMITERS.set(id, limiter);
+  }
+  return limiter;
+}
+
+const isoFromSeconds = (seconds: number): string => new Date(seconds * 1000).toISOString();
+
+// ---------------------------------------------------------------- Etherscan
+
+interface EtherscanBody {
+  status?: unknown;
+  message?: unknown;
+  result?: unknown;
+}
+
+interface EtherscanContext extends HistoryOptions {
+  chain: Chain;
+  key: string;
+}
+
+/**
+ * One Etherscan V2 call. Undefined on any failure, with the reason in `notes`;
+ * an empty `[]` for "No transactions found". Backs off once on a rate limit.
+ */
+async function etherscan(ctx: EtherscanContext, params: Record<string, string>): Promise<unknown | undefined> {
+  const chainId = ETHERSCAN_CHAIN_IDS[ctx.chain];
+  if (chainId === undefined) {
+    ctx.notes.push(`no Etherscan V2 chain id for ${ctx.chain}.`);
+    return undefined;
+  }
+  const url = new URL(ETHERSCAN_V2_URL);
+  for (const [k, v] of Object.entries({ chainid: String(chainId), ...params, apikey: ctx.key })) url.searchParams.set(k, v);
+  const limiter = limiterFor(url.host, ctx.rateLimitMs ?? 220);
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const response = await limiter.run(() =>
+        (ctx.fetchImpl ?? fetch)(url.toString(), {
+          headers: { accept: 'application/json' },
+          signal: AbortSignal.any([AbortSignal.timeout(ctx.timeoutMs ?? 20_000), ...(ctx.signal ? [ctx.signal] : [])]),
+        }),
+      );
+      if (!response.ok) {
+        ctx.notes.push(`Etherscan answered HTTP ${response.status}.`);
+        return undefined;
+      }
+      const body = (await response.json()) as EtherscanBody;
+      if (Array.isArray(body?.result)) return body.result;
+      const reason = typeof body?.result === 'string' ? body.result : String(body?.message ?? 'unknown error');
+      if (/no transactions found|no records found/i.test(`${body?.message} ${reason}`)) return [];
+      if (attempt === 0 && /rate limit/i.test(reason)) {
+        await new Promise((resolve) => setTimeout(resolve, 1_000));
+        continue;
+      }
+      // getblocknobytime answers status "1" with a string result.
+      if (String(body?.status) === '1') return body.result;
+      ctx.notes.push(`Etherscan said "${redact(reason, ctx.key).slice(0, 160)}".`);
+      return undefined;
+    } catch (error) {
+      ctx.notes.push(`Etherscan request failed: ${errorText(error, ctx.key)}`);
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+interface TokenTx {
+  from?: unknown;
+  to?: unknown;
+  contractAddress?: unknown;
+  timeStamp?: unknown;
+}
+
+const lower = (value: unknown): string | undefined => (typeof value === 'string' ? value.toLowerCase() : undefined);
+
+/** Addresses that are not a person: burn, zero, a labelled router, pool or bonding curve. */
+function isEvmInfrastructure(address: string): boolean {
+  return isZeroAddress(address) || isEvmBurnAddress(address) || labelIsExcluded(lookupEvmAddress(address)?.label);
+}
+
+export interface EvmEarlyBuyersInput extends HistoryOptions {
+  chain: Chain;
+  token: string;
+  /** Lowercase pool addresses; a buy is a transfer out of one of them. */
+  pools: readonly string[];
+  etherscanApiKey: string;
+  /** Most positions returned. */
+  limit?: number;
+  /** Etherscan pages read, 1000 transfers each. */
+  maxPages?: number;
+}
+
+/**
+ * First buyers of an EVM token, in order, from the explorer's token-transfer
+ * list (oldest first).
+ *
+ * A buy is a transfer out of a pool. Launch is the first such transfer, even
+ * when its recipient is later excluded: that is when trading opened. Router
+ * and pool recipients, burn addresses and the token contract itself (tax
+ * collection) are skipped, so what is left is the wallet that received the
+ * tokens. A buy routed through an unlabelled aggregator contract is credited
+ * to that contract, not the person behind it: an undercount of real buyers,
+ * not a false match.
+ *
+ * Needs the launch pool in `pools`. DexScreener lists current pools, so a
+ * token whose first pool has since been abandoned reads as "no buys found"
+ * and gets a note.
+ */
+export async function fetchEvmEarlyBuyers(input: EvmEarlyBuyersInput): Promise<BuyerHistory> {
+  const { notes } = input;
+  const key = input.etherscanApiKey.trim();
+  if (!key) {
+    notes.push('early buyers not read: ETHERSCAN_API_KEY is not set.');
+    return { positions: [] };
+  }
+  const token = input.token.toLowerCase();
+  const pools = new Set(input.pools.map((pool) => pool.toLowerCase()));
+  if (pools.size === 0) {
+    notes.push('early buyers not read: no pool addresses known for the token.');
+    return { positions: [] };
+  }
+  const limit = Math.max(1, input.limit ?? 200);
+  const tokenId = makeTokenId(input.chain, token);
+  const ctx: EtherscanContext = { ...input, key };
+
+  const positions: WalletPosition[] = [];
+  const seen = new Set<string>();
+  let launchSeconds: number | undefined;
+  for (let page = 1; page <= (input.maxPages ?? 5); page++) {
+    const rows = await etherscan(ctx, {
+      module: 'account',
+      action: 'tokentx',
+      contractaddress: token,
+      startblock: '0',
+      endblock: '99999999',
+      page: String(page),
+      offset: String(ETHERSCAN_PAGE_SIZE),
+      sort: 'asc',
+    });
+    if (!Array.isArray(rows)) break;
+    for (const row of rows as TokenTx[]) {
+      const from = lower(row.from);
+      const to = lower(row.to);
+      const seconds = Number(row.timeStamp);
+      if (!from || !to || !Number.isFinite(seconds) || !pools.has(from) || pools.has(to)) continue;
+      launchSeconds ??= seconds;
+      if (to === token || isEvmInfrastructure(to) || seen.has(to)) continue;
+      seen.add(to);
+      positions.push({
+        wallet: to,
+        chain: input.chain,
+        tokenId,
+        role: 'early-buyer',
+        firstBuyAt: isoFromSeconds(seconds),
+        minutesAfterLaunch: Math.max(0, (seconds - launchSeconds) / 60),
+        rank: positions.length + 1,
+      });
+      if (positions.length >= limit) break;
+    }
+    if (positions.length >= limit || rows.length < ETHERSCAN_PAGE_SIZE) break;
+  }
+  if (launchSeconds === undefined) {
+    notes.push(`no buy from a known pool found for ${token}: the launch pool may no longer be listed.`);
+    return { positions };
+  }
+  return { positions, launchedAt: isoFromSeconds(launchSeconds) };
+}
+
+export interface EvmActivityInput extends HistoryOptions {
+  chain: Chain;
+  wallet: string;
+  etherscanApiKey: string;
+  /** The window ends here (default: now) and starts `windowDays` earlier. */
+  until?: Date;
+  windowDays?: number;
+  /** Etherscan pages read, 1000 transfers each. */
+  maxPages?: number;
+}
+
+/**
+ * How many distinct tokens an EVM wallet received in a window: the
+ * denominator for its hit rate.
+ *
+ * The window is anchored on purpose (`until`), not "the last year": the
+ * winners are from an era, and a wallet's volume today says nothing about how
+ * selective it was then. Block bounds come from `getblocknobytime`, then the
+ * transfers are read oldest first. Counts every token received (`to` is the
+ * wallet), airdropped spam included, so an airdrop-heavy wallet reads as a
+ * sprayer: the error is toward exclusion. `truncated` means the page cap hit
+ * and the count is a floor.
+ */
+export async function fetchEvmWalletActivity(input: EvmActivityInput): Promise<WalletActivity | undefined> {
+  const { notes } = input;
+  const key = input.etherscanApiKey.trim();
+  if (!key) {
+    notes.push('activity not read: ETHERSCAN_API_KEY is not set.');
+    return undefined;
+  }
+  const wallet = input.wallet.toLowerCase();
+  const windowDays = input.windowDays ?? 365;
+  const until = input.until ?? new Date();
+  const sinceSeconds = Math.floor(until.getTime() / 1000) - windowDays * 86_400;
+  const untilSeconds = Math.floor(until.getTime() / 1000);
+  const ctx: EtherscanContext = { ...input, key };
+
+  const block = async (timestamp: number, closest: 'before' | 'after') => {
+    const result = await etherscan(ctx, { module: 'block', action: 'getblocknobytime', timestamp: String(timestamp), closest });
+    return typeof result === 'string' && /^\d+$/.test(result) ? result : undefined;
+  };
+  const startblock = await block(sinceSeconds, 'after');
+  const endblock = await block(untilSeconds, 'before');
+  if (startblock === undefined || endblock === undefined) {
+    notes.push(`activity not read for ${wallet}: could not resolve the window to blocks.`);
+    return undefined;
+  }
+
+  const maxPages = input.maxPages ?? 5;
+  const tokens = new Set<string>();
+  let truncated = false;
+  for (let page = 1; page <= maxPages; page++) {
+    const rows = await etherscan(ctx, {
+      module: 'account',
+      action: 'tokentx',
+      address: wallet,
+      startblock,
+      endblock,
+      page: String(page),
+      offset: String(ETHERSCAN_PAGE_SIZE),
+      sort: 'asc',
+    });
+    if (!Array.isArray(rows)) {
+      // A later page failing leaves a floor; the first failing leaves nothing to report.
+      if (page === 1) return undefined;
+      truncated = true;
+      break;
+    }
+    for (const row of rows as TokenTx[]) {
+      const contract = lower(row.contractAddress);
+      if (contract && lower(row.to) === wallet) tokens.add(contract);
+    }
+    if (rows.length < ETHERSCAN_PAGE_SIZE) break;
+    if (page === maxPages) truncated = true;
+  }
+  return {
+    wallet: input.wallet,
+    chain: input.chain,
+    tokensTraded: tokens.size,
+    windowDays,
+    measuredAt: new Date().toISOString(),
+    truncated,
+  };
+}
+
+// ---------------------------------------------------------------- Helius
+
+/** Token balance entry of a transaction's meta; only the fields read here. */
+interface TokenBalance {
+  mint?: string;
+  owner?: string;
+  uiTokenAmount?: { amount?: string };
+}
+
+/** One entry of `result.data` in `transactionDetails: "full"` mode. */
+export interface HeliusTx {
+  blockTime?: number | null;
+  transaction?: { message?: { accountKeys?: (string | { pubkey?: string })[] } };
+  meta?: { err?: unknown; preTokenBalances?: TokenBalance[]; postTokenBalances?: TokenBalance[] } | null;
+}
+
+interface HeliusPage {
+  data?: HeliusTx[];
+  paginationToken?: string | null;
+}
+
+interface HeliusContext extends HistoryOptions {
+  heliusApiKey: string;
+  transport?: RpcTransport;
+}
+
+function heliusClient(ctx: HeliusContext): RpcClient {
+  return new RpcClient({
+    endpoints: [`${HELIUS_RPC_URL}?api-key=${ctx.heliusApiKey}`],
+    transport: ctx.transport ?? new HttpRpcTransport({ ...(ctx.fetchImpl ? { fetchImpl: ctx.fetchImpl } : {}) }),
+    logger: silentLogger,
+    // Full-mode pages are large; the public default of 10 s is too tight.
+    timeoutMs: ctx.timeoutMs ?? 45_000,
+    rateLimitMs: ctx.rateLimitMs ?? 150,
+    attempts: 2,
+    ...(ctx.signal ? { signal: ctx.signal } : {}),
+  });
+}
+
+/** Sum of a mint's balances owned by one wallet, raw units. Undefined entries count as 0. */
+function ownedAmount(balances: readonly TokenBalance[] | undefined, mint: string, owner: string): bigint {
+  let total = 0n;
+  for (const entry of balances ?? []) {
+    if (entry.mint === mint && entry.owner === owner) total += safeBigInt(entry.uiTokenAmount?.amount) ?? 0n;
+  }
+  return total;
+}
+
+function feePayer(tx: HeliusTx): string | undefined {
+  const first = tx.transaction?.message?.accountKeys?.[0];
+  return typeof first === 'string' ? first : first?.pubkey;
+}
+
+/**
+ * The buyer of `mint` in a transaction: the fee payer, when its own balance of
+ * the mint rose. A swap's signer is the buyer; a transfer to someone else is
+ * not a buy, and a relayed swap (someone else paying the fee) is missed
+ * rather than misattributed.
+ */
+export function solanaBuyer(tx: HeliusTx, mint: string): string | undefined {
+  if (tx.meta?.err) return undefined;
+  const payer = feePayer(tx);
+  if (!payer) return undefined;
+  const before = ownedAmount(tx.meta?.preTokenBalances, mint, payer);
+  const after = ownedAmount(tx.meta?.postTokenBalances, mint, payer);
+  return after > before ? payer : undefined;
+}
+
+/** Every mint whose balance owned by `wallet` rose in the transaction. */
+export function solanaMintsGained(tx: HeliusTx, wallet: string): string[] {
+  if (tx.meta?.err) return [];
+  const mints = new Set<string>();
+  for (const entry of tx.meta?.postTokenBalances ?? []) if (entry.owner === wallet && entry.mint) mints.add(entry.mint);
+  return [...mints].filter((mint) => ownedAmount(tx.meta?.postTokenBalances, mint, wallet) > ownedAmount(tx.meta?.preTokenBalances, mint, wallet));
+}
+
+async function heliusPage(
+  client: RpcClient,
+  ctx: HeliusContext,
+  address: string,
+  options: Record<string, unknown>,
+): Promise<HeliusPage | undefined> {
+  const attempt = await client.tryCall<HeliusPage>('getTransactionsForAddress', [
+    address,
+    { transactionDetails: 'full', maxSupportedTransactionVersion: HELIUS_MAX_TX_VERSION, ...options },
+  ]);
+  if (!attempt.ok) {
+    ctx.notes.push(`Helius getTransactionsForAddress failed: ${errorText(attempt.error, ctx.heliusApiKey)}`);
+    return undefined;
+  }
+  if (!attempt.value || !Array.isArray(attempt.value.data)) {
+    ctx.notes.push('Helius getTransactionsForAddress returned an unexpected payload (no result.data array).');
+    return undefined;
+  }
+  return attempt.value;
+}
+
+export interface SolanaEarlyBuyersInput extends HistoryOptions {
+  mint: string;
+  heliusApiKey: string;
+  transport?: RpcTransport;
+  limit?: number;
+  maxPages?: number;
+}
+
+/**
+ * First buyers of a Solana mint, oldest transaction first, from Helius
+ * `getTransactionsForAddress` (a paid-plan method, Helius-only).
+ *
+ * Launch is the block time of the first transaction in which anyone's balance
+ * of the mint rose by their own signature. Pump.fun's creator, who buys in the
+ * create transaction, is therefore rank 1: the funder rule in
+ * `matchSmartMoney` is what keeps a deployer cabal from reading as alpha.
+ * Programs and pools are skipped by label; the fee-payer rule already skips
+ * most of them.
+ */
+export async function fetchSolanaEarlyBuyers(input: SolanaEarlyBuyersInput): Promise<BuyerHistory> {
+  const { notes, mint } = input;
+  const key = input.heliusApiKey.trim();
+  if (!key) {
+    notes.push('early buyers not read: HELIUS_API_KEY is not set.');
+    return { positions: [] };
+  }
+  const ctx: HeliusContext = { ...input, heliusApiKey: key };
+  const client = heliusClient(ctx);
+  const limit = Math.max(1, input.limit ?? 200);
+  const tokenId = makeTokenId('solana', mint);
+
+  const positions: WalletPosition[] = [];
+  const seen = new Set<string>();
+  let launchSeconds: number | undefined;
+  let paginationToken: string | undefined;
+  for (let page = 0; page < (input.maxPages ?? 10); page++) {
+    const result = await heliusPage(client, ctx, mint, {
+      sortOrder: 'asc',
+      limit: HELIUS_BUYER_PAGE_LIMIT,
+      filters: { status: 'succeeded' },
+      ...(paginationToken ? { paginationToken } : {}),
+    });
+    if (!result) break;
+    for (const tx of result.data ?? []) {
+      const buyer = solanaBuyer(tx, mint);
+      const seconds = tx.blockTime ?? undefined;
+      if (!buyer || seconds === undefined) continue;
+      launchSeconds ??= seconds;
+      if (seen.has(buyer) || labelIsExcluded(lookupSolanaAddress(buyer)?.label)) continue;
+      seen.add(buyer);
+      positions.push({
+        wallet: buyer,
+        chain: 'solana',
+        tokenId,
+        role: 'early-buyer',
+        firstBuyAt: isoFromSeconds(seconds),
+        minutesAfterLaunch: Math.max(0, (seconds - launchSeconds) / 60),
+        rank: positions.length + 1,
+      });
+      if (positions.length >= limit) break;
+    }
+    paginationToken = result.paginationToken ?? undefined;
+    if (positions.length >= limit || !paginationToken) break;
+  }
+  if (launchSeconds === undefined) {
+    notes.push(`no buyer found in the first transactions of ${mint}.`);
+    return { positions };
+  }
+  return { positions, launchedAt: isoFromSeconds(launchSeconds) };
+}
+
+export interface SolanaActivityInput extends HistoryOptions {
+  wallet: string;
+  heliusApiKey: string;
+  transport?: RpcTransport;
+  /** The window ends here (default: now) and starts `windowDays` earlier. */
+  until?: Date;
+  windowDays?: number;
+  maxPages?: number;
+}
+
+/**
+ * Distinct mints a Solana wallet's balance rose in over a window: the
+ * denominator for its hit rate. Anchored like the EVM read (see there), with
+ * `filters.blockTime` doing the windowing and `tokenAccounts: balanceChanged`
+ * so trades that touch only the wallet's token accounts are included.
+ * `truncated` means the page cap hit, and the count is a floor.
+ */
+export async function fetchSolanaWalletActivity(input: SolanaActivityInput): Promise<WalletActivity | undefined> {
+  const { notes } = input;
+  const key = input.heliusApiKey.trim();
+  if (!key) {
+    notes.push('activity not read: HELIUS_API_KEY is not set.');
+    return undefined;
+  }
+  const ctx: HeliusContext = { ...input, heliusApiKey: key };
+  const client = heliusClient(ctx);
+  const windowDays = input.windowDays ?? 365;
+  const untilSeconds = Math.floor((input.until ?? new Date()).getTime() / 1000);
+  const maxPages = input.maxPages ?? 3;
+
+  const mints = new Set<string>();
+  let truncated = false;
+  let paginationToken: string | undefined;
+  for (let page = 0; page < maxPages; page++) {
+    const result = await heliusPage(client, ctx, input.wallet, {
+      sortOrder: 'asc',
+      limit: HELIUS_ACTIVITY_PAGE_LIMIT,
+      filters: {
+        status: 'succeeded',
+        tokenAccounts: 'balanceChanged',
+        blockTime: { gte: untilSeconds - windowDays * 86_400, lte: untilSeconds },
+      },
+      ...(paginationToken ? { paginationToken } : {}),
+    });
+    if (!result) {
+      if (page === 0) return undefined;
+      truncated = true;
+      break;
+    }
+    for (const tx of result.data ?? []) for (const mint of solanaMintsGained(tx, input.wallet)) mints.add(mint);
+    paginationToken = result.paginationToken ?? undefined;
+    if (!paginationToken) break;
+    if (page === maxPages - 1) truncated = true;
+  }
+  return {
+    wallet: input.wallet,
+    chain: 'solana',
+    tokensTraded: mints.size,
+    windowDays,
+    measuredAt: new Date().toISOString(),
+    truncated,
+  };
+}
+
+/** Chain-dispatching front for `activity`. Undefined when the chain has no reader or the read failed. */
+export async function fetchWalletActivity(
+  input: HistoryOptions & {
+    chain: Chain;
+    wallet: string;
+    etherscanApiKey?: string;
+    heliusApiKey?: string;
+    transport?: RpcTransport;
+    until?: Date;
+    windowDays?: number;
+  },
+): Promise<WalletActivity | undefined> {
+  if (input.chain === 'solana') {
+    return fetchSolanaWalletActivity({ ...input, heliusApiKey: input.heliusApiKey ?? '' });
+  }
+  if (ETHERSCAN_CHAIN_IDS[input.chain] !== undefined) {
+    return fetchEvmWalletActivity({ ...input, etherscanApiKey: input.etherscanApiKey ?? '' });
+  }
+  input.notes.push(`no wallet-activity reader for ${input.chain}.`);
+  return undefined;
+}
+
+// ---------------------------------------------------------------- Solana holders
+
+export interface SolanaTopHoldersInput extends HistoryOptions {
+  mint: string;
+  /** A standard Solana JSON-RPC endpoint (`getTokenLargestAccounts`, `getMultipleAccounts`). */
+  rpcUrl: string;
+  transport?: RpcTransport;
+  /** Pool addresses (from DexScreener) to skip: a pool is a holder only by accident. */
+  pools?: readonly string[];
+}
+
+/**
+ * Current top holders of a Solana mint, by wallet. Uses the same reads as the
+ * analyser (largest accounts, resolved to owners and summed per owner), then
+ * drops pools, protocol authorities, burn addresses and exchanges: none of
+ * those is a person to learn from. A token account whose owner could not be
+ * resolved is skipped too, since its address is not a wallet.
+ */
+export async function fetchSolanaTopHolders(input: SolanaTopHoldersInput): Promise<WalletPosition[]> {
+  const { notes, mint } = input;
+  const client = new RpcClient({
+    endpoints: [input.rpcUrl],
+    transport: input.transport ?? new HttpRpcTransport({ ...(input.fetchImpl ? { fetchImpl: input.fetchImpl } : {}) }),
+    logger: silentLogger,
+    timeoutMs: input.timeoutMs ?? 15_000,
+    rateLimitMs: input.rateLimitMs ?? 150,
+    attempts: 2,
+    ...(input.signal ? { signal: input.signal } : {}),
+  });
+  const largest = await client.tryCall<{ value?: LargestAccount[] }>('getTokenLargestAccounts', [mint, { commitment: 'confirmed' }]);
+  if (!largest.ok) {
+    notes.push(`getTokenLargestAccounts failed: ${describe(largest.error)}`);
+    return [];
+  }
+  const accounts = (largest.value?.value ?? []).filter((entry) => typeof entry.address === 'string');
+  const owners = await resolveOwners(
+    client,
+    accounts.map((entry) => entry.address as string),
+    notes,
+    silentLogger,
+  );
+  const pools = new Set(input.pools ?? []);
+  const tokenId = makeTokenId('solana', mint);
+  const positions: WalletPosition[] = [];
+  const buckets = [...bucketByOwner(accounts, owners).values()].sort((a, b) => (b.raw > a.raw ? 1 : b.raw < a.raw ? -1 : 0));
+  for (const bucket of buckets) {
+    if (bucket.unresolved || pools.has(bucket.owner) || bucket.tokenAccounts.some((account) => pools.has(account))) continue;
+    const label = lookupSolanaAddress(bucket.owner)?.label;
+    if (labelIsExcluded(label) || label?.startsWith('cex:')) continue;
+    positions.push({ wallet: bucket.owner, chain: 'solana', tokenId, role: 'top-holder', rank: positions.length + 1 });
+  }
+  return positions;
+}

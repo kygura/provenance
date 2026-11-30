@@ -1,4 +1,5 @@
 import type { Chain } from './chains';
+import type { SmartMoneyHit } from './wallets';
 
 export type RiskSeverity = 'info' | 'warn' | 'critical';
 
@@ -70,6 +71,8 @@ export interface FundingCluster {
   boughtPct: number;
   /** Share of total supply they still hold, percent. */
   stillHeldPct?: number;
+  /** The clustered wallet addresses (at most `MAX_TRACED_BUYERS`), so a smart-money match can tell one actor from several. */
+  members?: string[];
 }
 
 export interface LaunchFunding {
@@ -83,6 +86,12 @@ export interface LaunchFunding {
   clusters: FundingCluster[];
   /** Sum of `boughtPct` over `clusters`, percent. */
   clusteredPct: number;
+}
+
+/** One early buyer: who, and how much of total supply they took in the window. */
+export interface EarlyBuyerShare {
+  address: string;
+  boughtPct: number;
 }
 
 export type AnalysisMethod = 'rpc' | 'explorer' | 'indexer' | 'partial' | 'unavailable';
@@ -137,6 +146,17 @@ export interface ChainAnalysis {
   sniping?: LaunchSniping;
   /** EVM: early buyers grouped by funding source. Needs `ETHERSCAN_API_KEY`. */
   funding?: LaunchFunding;
+  /**
+   * EVM: the largest buyers of the first 30 minutes of trading (up to 50),
+   * largest first, as a share of total supply. Present whenever `sniping` is.
+   * The wallet-crossover match reads it; it is not scored.
+   */
+  earlyBuyers?: EarlyBuyerShare[];
+  /**
+   * Early buyers and top holders found on the tracked-wallet list
+   * (docs/wallets.md). Evidence only: not an input to the score or any alert.
+   */
+  smartMoney?: SmartMoneyHit;
   /** Buy/sell tax in percent where detectable. */
   buyTaxPct?: number;
   sellTaxPct?: number;

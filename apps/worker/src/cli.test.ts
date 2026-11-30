@@ -66,6 +66,18 @@ describe('commands', () => {
     expect(harness.store.snapshots).toHaveLength(1);
   });
 
+  test('wallets needs a known subcommand; wallets show reads the store and writes nothing', async () => {
+    const harness = makeHarness();
+    const bad = await run(['wallets'], { deps: harness.deps });
+    expect(bad.code).toBe(EXIT_CONFIG);
+    expect(bad.out).toContain('wallets needs one of');
+    const show = await run(['wallets', 'show', '--top', '5'], { deps: harness.deps });
+    expect(show.code).toBe(EXIT_OK);
+    expect(show.out).toContain('no ranking yet');
+    expect(harness.store.calls).not.toContain('replaceTrackedWallets');
+    expect((await run(['wallets', 'show', '--top', 'many'], { deps: harness.deps })).code).toBe(EXIT_CONFIG);
+  });
+
   test('a failed run exits 1', async () => {
     const harness = makeHarness({
       snapshots: [makeSnapshot('solana:aaa')],

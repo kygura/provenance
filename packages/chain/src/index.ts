@@ -43,3 +43,19 @@ export {
 export { MockRpcTransport, type MockHandler } from './mock';
 export { createFixtureTransport, FixtureRpcTransport } from './fixtures';
 export { measureSniping, snipeWindowBlocks, SNIPE_WINDOW_SECONDS, type PoolTransfer, type SnipingInput } from './sniping';
+export {
+  fetchEvmEarlyBuyers,
+  fetchEvmWalletActivity,
+  fetchSolanaEarlyBuyers,
+  fetchSolanaWalletActivity,
+  fetchSolanaTopHolders,
+  fetchWalletActivity,
+  solanaBuyer,
+  solanaMintsGained,
+  HELIUS_RPC_URL,
+  HELIUS_MAX_TX_VERSION,
+  type BuyerHistory,
+  type HeliusTx,
+  type HistoryOptions,
+} from './history';
+export { selectEarlyBuyers, earlyBuyerShares, MAX_EARLY_BUYERS, MAX_TRACED_BUYERS, type EarlyBuyer } from './funding';

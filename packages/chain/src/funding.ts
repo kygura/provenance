@@ -12,13 +12,16 @@
  * caller. Exchange hot wallets and bridges fund everyone, so the caller marks
  * them as hubs and they never link two wallets.
  */
-import type { LaunchFunding, FundingCluster } from '@provenance/core';
+import type { EarlyBuyerShare, LaunchFunding, FundingCluster } from '@provenance/core';
 import type { PoolTransfer } from './sniping';
 
 /** Seconds of trading counted for funding: the first half hour. */
 export const FUNDING_WINDOW_SECONDS = 1800;
 /** Buyers traced per token; each costs a funding lookup. */
 export const MAX_TRACED_BUYERS = 20;
+
+/** Early buyers kept on the analysis for the smart-money match; funding traces only the top `MAX_TRACED_BUYERS`. */
+export const MAX_EARLY_BUYERS = 50;
 
 export interface EarlyBuyer {
   address: string;
@@ -68,6 +71,11 @@ export function selectEarlyBuyers(input: {
     .slice(0, input.max ?? MAX_TRACED_BUYERS);
 }
 
+/** Early buyers as a share of total supply, for `ChainAnalysis.earlyBuyers`. */
+export function earlyBuyerShares(buyers: readonly EarlyBuyer[], totalRaw: bigint): EarlyBuyerShare[] {
+  return buyers.map((b) => ({ address: b.address, boughtPct: pctOf(b.boughtRaw, totalRaw) }));
+}
+
 export function clusterFunding(input: FundingInput): LaunchFunding {
   const { funders, totalRaw } = input;
   const isHub = input.isHub ?? (() => false);
@@ -105,7 +113,14 @@ export function clusterFunding(input: FundingInput): LaunchFunding {
     const funder = [...votes].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1))[0]![0];
     const raw = members.reduce((s, m) => s + m.boughtRaw, 0n);
     clusteredRaw += raw;
-    const cluster: FundingCluster = { funder, wallets: members.length, boughtPct: pctOf(raw, totalRaw) };
+    // Members ride along so a later reader (the smart-money match) can tell
+    // whether two wallets it cares about sit in the same cluster.
+    const cluster: FundingCluster = {
+      funder,
+      wallets: members.length,
+      boughtPct: pctOf(raw, totalRaw),
+      members: members.map((m) => m.address),
+    };
     if (input.balances) {
       let held = 0n;
       for (const m of members) {

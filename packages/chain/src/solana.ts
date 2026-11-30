@@ -63,13 +63,13 @@ interface ParsedAccount {
   data?: { parsed?: { info?: Record<string, unknown>; type?: string }; program?: string };
 }
 
-interface TokenAmount {
+export interface TokenAmount {
   amount?: string;
   decimals?: number;
   uiAmount?: number | null;
 }
 
-interface LargestAccount extends TokenAmount {
+export interface LargestAccount extends TokenAmount {
   address?: string;
 }
 
@@ -79,7 +79,7 @@ interface ProgramAccount {
 }
 
 /** Aggregate of every token account that resolved to one owner. */
-interface OwnerBucket {
+export interface OwnerBucket {
   owner: string;
   raw: bigint;
   tokenAccounts: string[];
@@ -212,19 +212,7 @@ export async function analyzeSolana(
   const owners = await resolveOwners(client, accountAddresses, notes, logger);
   if (accountAddresses.length > 0 && owners.size === 0) degraded = true;
 
-  const buckets = new Map<string, OwnerBucket>();
-  for (const entry of largest) {
-    const account = entry.address;
-    if (!account) continue;
-    const raw = safeBigInt(entry.amount);
-    if (raw === undefined || raw === 0n) continue;
-    const owner = owners.get(account);
-    const key = owner ?? account;
-    const bucket = buckets.get(key) ?? { owner: key, raw: 0n, tokenAccounts: [], unresolved: owner === undefined };
-    bucket.raw += raw;
-    bucket.tokenAccounts.push(account);
-    buckets.set(key, bucket);
-  }
+  const buckets = bucketByOwner(largest, owners);
 
   const unresolvedCount = [...buckets.values()].filter((bucket) => bucket.unresolved).length;
   if (unresolvedCount > 0) {
@@ -309,7 +297,32 @@ export async function analyzeSolana(
 
 // ---------------------------------------------------------------- helpers
 
-async function resolveOwners(
+/**
+ * Sums token accounts per owner. An account whose owner did not resolve is
+ * keyed by its own address and flagged `unresolved`, never merged into a
+ * wallet it may not belong to.
+ */
+export function bucketByOwner(
+  largest: readonly LargestAccount[],
+  owners: ReadonlyMap<string, string>,
+): Map<string, OwnerBucket> {
+  const buckets = new Map<string, OwnerBucket>();
+  for (const entry of largest) {
+    const account = entry.address;
+    if (!account) continue;
+    const raw = safeBigInt(entry.amount);
+    if (raw === undefined || raw === 0n) continue;
+    const owner = owners.get(account);
+    const key = owner ?? account;
+    const bucket = buckets.get(key) ?? { owner: key, raw: 0n, tokenAccounts: [], unresolved: owner === undefined };
+    bucket.raw += raw;
+    bucket.tokenAccounts.push(account);
+    buckets.set(key, bucket);
+  }
+  return buckets;
+}
+
+export async function resolveOwners(
   client: RpcClient,
   accounts: readonly string[],
   notes: string[],

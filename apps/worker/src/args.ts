@@ -33,6 +33,7 @@ export const COMMANDS = [
   'calibrate',
   'ingest',
   'research',
+  'wallets',
   'help',
   'version',
 ] as const;
@@ -57,6 +58,9 @@ export const VALUE_FLAGS = [
   'since-hours',
   'token',
   'research-mode',
+  'max',
+  'top',
+  'wallet',
 ] as const;
 
 export const BOOLEAN_FLAGS = [

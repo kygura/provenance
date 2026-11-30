@@ -403,6 +403,11 @@ export interface AppConfig {
   anthropicApiKey?: string;
   /** Optional: enables `contractVerified`. Every other EVM read is keyless. */
   etherscanApiKey?: string;
+  /**
+   * Optional: Helius RPC, for `getTransactionsForAddress`. Used only by the
+   * manual `wallets` backfill (docs/wallets.md), never by a scheduled run.
+   */
+  heliusApiKey?: string;
   /** Exa search: finds DexTools' trending pairs, and is the search tool for every non-Anthropic model. */
   exaApiKey?: string;
   pipeline: PipelineConfig;
@@ -569,6 +574,7 @@ export function loadConfig(raw: Record<string, string | undefined> = process.env
     databaseAuthToken: extractJwt(env.DATABASE_AUTH_TOKEN),
     anthropicApiKey: env.ANTHROPIC_API_KEY,
     etherscanApiKey: env.ETHERSCAN_API_KEY,
+    heliusApiKey: env.HELIUS_API_KEY || undefined,
     exaApiKey: env.EXA_API_KEY || undefined,
     dataDir: env.PROVENANCE_DATA_DIR ?? './data',
     logLevel: (env.LOG_LEVEL as AppConfig['logLevel']) ?? 'info',

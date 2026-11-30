@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import {
   clusterFunding,
+  earlyBuyerShares,
   fundingWindowBlocks,
   selectEarlyBuyers,
   type EarlyBuyer,
@@ -59,6 +60,16 @@ describe('selectEarlyBuyers', () => {
   });
 });
 
+describe('earlyBuyerShares', () => {
+  test('shares of total supply, in the order given', () => {
+    expect(earlyBuyerShares(buyers(['0xa', 25_000n], ['0xb', 5_000n]), 100_000n)).toEqual([
+      { address: '0xa', boughtPct: 25 },
+      { address: '0xb', boughtPct: 5 },
+    ]);
+    expect(earlyBuyerShares(buyers(['0xa', 1n]), 0n)).toEqual([{ address: '0xa', boughtPct: 0 }]);
+  });
+});
+
 describe('clusterFunding', () => {
   test('one funder fanning out to three wallets is one cluster', () => {
     const b = buyers(['0xa', 100_000n], ['0xb', 50_000n], ['0xc', 50_000n], ['0xd', 10_000n]);
@@ -67,14 +78,14 @@ describe('clusterFunding', () => {
     });
     expect(r.traced).toBe(4);
     expect(r.untraced).toBe(0);
-    expect(r.clusters).toEqual([{ funder: '0xf', wallets: 3, boughtPct: 20, stillHeldPct: 5 }]);
+    expect(r.clusters).toEqual([{ funder: '0xf', wallets: 3, boughtPct: 20, stillHeldPct: 5, members: ['0xa', '0xb', '0xc'] }]);
     expect(r.clusteredPct).toBe(20);
     expect(r.windowBlocks).toBe(150);
   });
 
   test('stillHeldPct is absent without balances', () => {
     const r = cluster(buyers(['0xa', 1n], ['0xb', 1n]), { '0xa': '0xf', '0xb': '0xf' });
-    expect(r.clusters[0]).toEqual({ funder: '0xf', wallets: 2, boughtPct: 0.0002 });
+    expect(r.clusters[0]).toEqual({ funder: '0xf', wallets: 2, boughtPct: 0.0002, members: ['0xa', '0xb'] });
   });
 
   test('a hub funder never links wallets', () => {
@@ -89,7 +100,7 @@ describe('clusterFunding', () => {
     // X funds A and B; A funds C
     const b = buyers(['0xa', 10_000n], ['0xb', 10_000n], ['0xc', 10_000n]);
     const r = cluster(b, { '0xa': '0xx', '0xb': '0xx', '0xc': '0xa' });
-    expect(r.clusters).toEqual([{ funder: '0xx', wallets: 3, boughtPct: 3 }]);
+    expect(r.clusters).toEqual([{ funder: '0xx', wallets: 3, boughtPct: 3, members: ['0xa', '0xb', '0xc'] }]);
   });
 
   test('funder tie breaks to the smallest address', () => {
@@ -98,7 +109,7 @@ describe('clusterFunding', () => {
     const r = cluster(b, { '0xa': '0xx2', '0xb': '0xx2', '0xc': '0xa' });
     expect(r.clusters[0]!.funder).toBe('0xx2'); // 2 votes beat the tie
     const tie = cluster(b, { '0xa': '0xx2', '0xb': '0xx1', '0xc': '0xa' });
-    expect(tie.clusters).toEqual([{ funder: '0xa', wallets: 2, boughtPct: 0.0002 }]);
+    expect(tie.clusters).toEqual([{ funder: '0xa', wallets: 2, boughtPct: 0.0002, members: ['0xa', '0xc'] }]);
   });
 
   test('untraced buyers are counted, missing keys are ignored', () => {
@@ -106,7 +117,7 @@ describe('clusterFunding', () => {
     const r = cluster(b, { '0xa': '0xf', '0xb': '0xf', '0xc': undefined });
     expect(r.traced).toBe(2);
     expect(r.untraced).toBe(1); // 0xd was never looked up
-    expect(r.clusters).toEqual([{ funder: '0xf', wallets: 2, boughtPct: 2 }]);
+    expect(r.clusters).toEqual([{ funder: '0xf', wallets: 2, boughtPct: 2, members: ['0xa', '0xb'] }]);
   });
 
   test('self-funded buyer adds no edge', () => {

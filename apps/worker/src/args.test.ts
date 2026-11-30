@@ -19,6 +19,15 @@ describe('parseArgs', () => {
     expect(inline.flags).toEqual({ limit: '5', chains: 'sol,base' });
   });
 
+  test('wallets takes a subcommand, a file and its value flags', () => {
+    const parsed = parseArgs(['wallets', 'backfill', '--token', 'base:0xabc', '--limit', '50', '--dry-run']);
+    expect(parsed.command).toBe('wallets');
+    expect(parsed.positionals).toEqual(['backfill']);
+    expect(parsed.flags).toEqual({ token: 'base:0xabc', limit: '50', 'dry-run': true });
+    expect(parseArgs(['wallets', 'show', '--top=10', '--wallet', '0xabc']).flags).toEqual({ top: '10', wallet: '0xabc' });
+    expect(parseArgs(['wallets', 'import', 'data/winners-2024.json']).positionals).toEqual(['import', 'data/winners-2024.json']);
+  });
+
   test('booleans stand alone and short forms expand', () => {
     const parsed = parseArgs(['run', '--dry-run', '--fixtures', '--no-llm', '-v']);
     expect(parsed.flags).toEqual({

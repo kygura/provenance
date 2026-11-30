@@ -1,0 +1,103 @@
+[
+  {
+    "chain": "solana",
+    "address": "EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm",
+    "symbol": "WIF"
+  },
+  {
+    "chain": "solana",
+    "address": "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263",
+    "symbol": "BONK"
+  },
+  {
+    "chain": "solana",
+    "address": "7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr",
+    "symbol": "POPCAT"
+  },
+  {
+    "chain": "solana",
+    "address": "MEW1gQWJ3nEXg2qgERiKu7FAFj79PHvQVREQUzScPP5",
+    "symbol": "MEW"
+  },
+  {
+    "chain": "solana",
+    "address": "ukHH6c7mMyiWCf1b9pnWe25TSpkDDt3H5pQZgZ74J82",
+    "symbol": "BOME"
+  },
+  {
+    "chain": "solana",
+    "address": "CzLSujWBLFsSjncfkh59rUFqvafWcY5tzedWJSuypump",
+    "symbol": "GOAT"
+  },
+  {
+    "chain": "solana",
+    "address": "2qEHjDLDLbuBgRYvsxhc5D6uDWAivNFZGan56P1tpump",
+    "symbol": "PNUT"
+  },
+  {
+    "chain": "solana",
+    "address": "ED5nyyWEzpPPiWimP8vYm7sD7TD3LAt3Q3gRTWHzPJBY",
+    "symbol": "MOODENG"
+  },
+  {
+    "chain": "solana",
+    "address": "A8C3xuqscfmyLrte3VmTqrAq8kgMASius9AFNANwpump",
+    "symbol": "FWOG"
+  },
+  {
+    "chain": "solana",
+    "address": "5mbK36SZ7J19An8jFochhQS4of8g6BwUjbeCSxBSoWdp",
+    "symbol": "MICHI"
+  },
+  {
+    "chain": "solana",
+    "address": "Df6yfrKC8kZE3KNkrHERKzAetSxbrWeniQfyJY4Jpump",
+    "symbol": "CHILLGUY"
+  },
+  {
+    "chain": "solana",
+    "address": "6ogzHhzdrQr9Pgv6hZ2MNze7UrzBMAFyBBWUYp1Fhitx",
+    "symbol": "RETARDIO"
+  },
+  {
+    "chain": "ethereum",
+    "address": "0x6982508145454Ce325dDbE47a25d4ec3d2311933",
+    "symbol": "PEPE",
+    "note": "2023 control"
+  },
+  {
+    "chain": "ethereum",
+    "address": "0xaaeE1A9723aaDB7afA2810263653A34bA2C21C7a",
+    "symbol": "MOG"
+  },
+  {
+    "chain": "ethereum",
+    "address": "0xe0f63a424a4439cbe457d80e4f4b51ad25b2c56c",
+    "symbol": "SPX"
+  },
+  {
+    "chain": "ethereum",
+    "address": "0xee2a03aa6dacf51c18679c516ad5283d8e7c2637",
+    "symbol": "Neiro"
+  },
+  {
+    "chain": "ethereum",
+    "address": "0xA35923162C49cF95e6BF26623385eb431ad920D3",
+    "symbol": "TURBO"
+  },
+  {
+    "chain": "base",
+    "address": "0x532f27101965dd16442E59d40670FaF5eBB142E4",
+    "symbol": "BRETT"
+  },
+  {
+    "chain": "base",
+    "address": "0xAC1Bd2486aAf3B5C0fc3Fd868558b082a531B2B4",
+    "symbol": "TOSHI"
+  },
+  {
+    "chain": "base",
+    "address": "0x4ed4E862860beD51a9570b96d89aF5E1B0Efefed",
+    "symbol": "DEGEN"
+  }
+]

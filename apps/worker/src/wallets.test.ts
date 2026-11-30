@@ -1,0 +1,301 @@
+import { describe, expect, test } from 'bun:test';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { loadConfig, type AppConfig, type WalletActivity, type WalletPosition } from '@provenance/core';
+import { FakeStore } from './test-fakes';
+import {
+  activityWindowEnd,
+  infrastructureReason,
+  walletsActivity,
+  walletsBackfill,
+  walletsImport,
+  walletsRank,
+  walletsShow,
+  type WalletsContext,
+  type WalletsDeps,
+} from './wallets';
+
+const BRETT = '0x532f27101965dd16442E59d40670FaF5eBB142E4';
+const PEPE = '0x6982508145454Ce325dDbE47a25d4ec3d2311933';
+const WIF = 'EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm';
+const NOW = new Date('2026-06-01T00:00:00.000Z');
+
+function pairRow(chainId: string, address: string, symbol: string, pairAddress: string) {
+  return { chainId, pairAddress, baseToken: { address, symbol, name: symbol }, quoteToken: { address: 'q', symbol: 'WETH' }, liquidity: { usd: 1000 } };
+}
+
+/** DexScreener fake keyed by lowercase address. */
+function pairs(table: Record<string, unknown[]>) {
+  return async (addresses: string[]) => ({ pairs: addresses.flatMap((a) => table[a.toLowerCase()] ?? []) });
+}
+
+function app(keys: { etherscan?: string; helius?: string } = {}): AppConfig {
+  return { ...loadConfig({}), etherscanApiKey: keys.etherscan, heliusApiKey: keys.helius };
+}
+
+function noHistory(overrides: Partial<WalletsDeps['history']> = {}): WalletsDeps['history'] {
+  const empty = async () => ({ positions: [] as WalletPosition[] });
+  return {
+    fetchEvmEarlyBuyers: empty,
+    fetchSolanaEarlyBuyers: empty,
+    fetchSolanaTopHolders: async () => [],
+    fetchWalletActivity: async () => undefined,
+    ...overrides,
+  };
+}
+
+function make(opts: { keys?: { etherscan?: string; helius?: string }; table?: Record<string, unknown[]>; history?: WalletsDeps['history']; dryRun?: boolean } = {}) {
+  const store = new FakeStore();
+  const lines: string[] = [];
+  const ctx: WalletsContext = {
+    app: app(opts.keys),
+    store,
+    print: (line) => lines.push(line),
+    dryRun: opts.dryRun ?? false,
+    now: NOW,
+    deps: { fetchPairs: pairs(opts.table ?? {}), history: opts.history ?? noHistory() },
+  };
+  return { ctx, store, lines };
+}
+
+const winner = (chain: 'ethereum' | 'base' | 'solana', address: string, symbol: string, launchedAt?: string) => ({
+  tokenId: chain === 'solana' ? `solana:${address}` : `${chain}:${address.toLowerCase()}`,
+  chain,
+  address,
+  symbol,
+  addedAt: '2026-01-01T00:00:00.000Z',
+  ...(launchedAt ? { launchedAt } : {}),
+});
+
+describe('wallets import', () => {
+  function withFile(rows: unknown[]) {
+    const dir = mkdtempSync(join(tmpdir(), 'wallets-import-'));
+    const file = join(dir, 'winners.json');
+    writeFileSync(file, JSON.stringify(rows));
+    return { file, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+  }
+  const table = {
+    [BRETT.toLowerCase()]: [pairRow('base', BRETT, 'BRETT', '0xpool')],
+    [PEPE.toLowerCase()]: [pairRow('ethereum', PEPE, 'SOMETHINGELSE', '0xpool2')],
+  };
+
+  test('saves a verified winner (base included); refuses a symbol mismatch and an address with no pair', async () => {
+    const { ctx, store, lines } = make({ table });
+    const f = withFile([
+      { chain: 'base', address: BRETT, symbol: 'brett', note: 'seed' },
+      { chain: 'ethereum', address: PEPE, symbol: 'PEPE' },
+      { chain: 'solana', address: WIF, symbol: 'WIF' },
+      { chain: 'nowhere', address: 'x', symbol: 'X' },
+    ]);
+    try {
+      expect(await walletsImport(ctx, f.file)).toBe(0);
+    } finally {
+      f.cleanup();
+    }
+    expect(store.winners.map((w) => [w.tokenId, w.symbol, w.note])).toEqual([[`base:${BRETT.toLowerCase()}`, 'brett', 'seed']]);
+    expect(lines.join('\n')).toContain('DexScreener says that address is SOMETHINGELSE');
+    expect(lines.join('\n')).toContain('lists no pair');
+    expect(lines.at(-1)).toBe('imported 1 winner(s), 3 skipped');
+  });
+
+  test('--dry-run writes nothing; a missing or malformed file is a usage error', async () => {
+    const { ctx, store } = make({ table, dryRun: true });
+    const f = withFile([{ chain: 'base', address: BRETT, symbol: 'BRETT' }]);
+    try {
+      await walletsImport(ctx, f.file);
+    } finally {
+      f.cleanup();
+    }
+    expect(store.winners).toEqual([]);
+    expect(store.calls).not.toContain('saveWinners');
+    expect(await walletsImport(make().ctx, undefined)).toBe(2);
+    expect(await walletsImport(make().ctx, '/definitely/not/here.json')).toBe(2);
+  });
+});
+
+describe('wallets backfill', () => {
+  const brett = winner('base', BRETT, 'BRETT');
+  const wif = winner('solana', WIF, 'WIF');
+  const table = {
+    [BRETT.toLowerCase()]: [pairRow('base', BRETT, 'BRETT', '0xAAAAaaaaAAAAaaaaAAAAaaaaAAAAaaaaAAAAaaaa')],
+  };
+  const buyer = (wallet: string, tokenId: string): WalletPosition => ({ wallet, chain: 'base', tokenId, role: 'early-buyer', rank: 1, minutesAfterLaunch: 1 });
+
+  test('without HELIUS_API_KEY solana is one skip line and the EVM chains carry on', async () => {
+    const seen: unknown[] = [];
+    const history = noHistory({
+      fetchEvmEarlyBuyers: async (input) => {
+        seen.push(input);
+        return { positions: [buyer('0xw1', brett.tokenId)], launchedAt: '2024-02-10T00:00:00.000Z' };
+      },
+      fetchSolanaEarlyBuyers: async () => {
+        throw new Error('must not be called');
+      },
+    });
+    const { ctx, store, lines } = make({ keys: { etherscan: 'E' }, table, history });
+    store.winners = [wif, brett, winner('solana', 'OTHERMINT', 'X')];
+    await walletsBackfill(ctx, {});
+    expect(lines.filter((l) => l.includes('solana skipped'))).toEqual(['solana skipped: HELIUS_API_KEY not set']);
+    expect(store.walletPositions).toHaveLength(1);
+    expect(store.winners.find((w) => w.symbol === 'BRETT')?.launchedAt).toBe('2024-02-10T00:00:00.000Z');
+    // Base was asked through the base chain with the DexScreener pool, lowercased.
+    expect(seen[0]).toMatchObject({ chain: 'base', token: BRETT, pools: ['0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'], limit: 200 });
+  });
+
+  test('without ETHERSCAN_API_KEY an EVM chain is skipped by name, once', async () => {
+    const { ctx, store, lines } = make({ keys: { helius: 'H' } });
+    store.winners = [brett, winner('base', '0x4ed4E862860beD51a9570b96d89aF5E1B0Efefed', 'DEGEN')];
+    await walletsBackfill(ctx, {});
+    expect(lines.filter((l) => l.includes('skipped'))).toEqual(['base skipped: ETHERSCAN_API_KEY not set']);
+    expect(store.walletPositions).toEqual([]);
+  });
+
+  test('only winners without positions are done, the token option redoes one, a dry run writes nothing', async () => {
+    const history = noHistory({ fetchEvmEarlyBuyers: async () => ({ positions: [buyer('0xw1', brett.tokenId)] }) });
+    const { ctx, store } = make({ keys: { etherscan: 'E' }, table, history });
+    store.winners = [brett];
+    store.walletPositions = [buyer('0xold', brett.tokenId)];
+    await walletsBackfill(ctx, {});
+    expect(store.walletPositions.map((p) => p.wallet)).toEqual(['0xold']);
+    await walletsBackfill(ctx, { token: brett.tokenId });
+    expect(store.walletPositions.map((p) => p.wallet)).toEqual(['0xold', '0xw1']);
+
+    const dry = make({ keys: { etherscan: 'E' }, table, history, dryRun: true });
+    dry.store.winners = [brett];
+    await walletsBackfill(dry.ctx, {});
+    expect(dry.store.walletPositions).toEqual([]);
+    expect(await walletsBackfill(make().ctx, { token: 'base:0xnope' })).toBe(2);
+  });
+});
+
+describe('wallets activity', () => {
+  const eth = winner('ethereum', PEPE, 'PEPE', '2024-03-01T00:00:00.000Z');
+  const brett = winner('base', BRETT, 'BRETT', '2024-02-01T00:00:00.000Z');
+  const wif = winner('solana', WIF, 'WIF');
+  const pos = (wallet: string, w: { tokenId: string }, chain: 'ethereum' | 'base' | 'solana'): WalletPosition => ({ wallet, chain, tokenId: w.tokenId, role: 'early-buyer', rank: 1 });
+
+  test('measures wallets with 2+ winners, most first, anchored to the newest winner; solana skipped once without a key', async () => {
+    const calls: { wallet: string; chain: string; until?: Date; windowDays?: number }[] = [];
+    const history = noHistory({
+      fetchWalletActivity: async (input) => {
+        calls.push({ wallet: input.wallet, chain: input.chain, until: input.until, windowDays: input.windowDays });
+        return { wallet: input.wallet, chain: input.chain, tokensTraded: 7, windowDays: 365, measuredAt: NOW.toISOString(), truncated: false };
+      },
+    });
+    const { ctx, store, lines } = make({ keys: { etherscan: 'E' }, history });
+    store.winners = [eth, brett, wif];
+    store.walletPositions = [
+      pos('0xaaa', eth, 'ethereum'),
+      pos('0xaaa', { tokenId: 'ethereum:0xother' }, 'ethereum'), // not a winner: ignored
+      pos('0xbbb', eth, 'ethereum'),
+      pos('0xbbb', { tokenId: eth.tokenId }, 'ethereum'),
+      pos('0xccc', brett, 'base'),
+      pos('0xccc', brett, 'base'),
+      pos('sol1', wif, 'solana'),
+    ];
+    // 0xbbb: two positions on one winner is still one winner, so nobody has 2 yet.
+    expect(await walletsActivity(ctx, {})).toBe(0);
+    expect(calls).toEqual([]);
+    expect(lines.at(-1)).toContain('nothing to measure');
+
+    store.walletPositions.push(pos('0xbbb', brett, 'base'), pos('0xbbb', brett, 'ethereum'));
+    store.walletPositions.push(pos('sol1', winner('solana', 'M2', 'M2'), 'solana'));
+    store.winners.push(winner('solana', 'M2', 'M2'));
+    await walletsActivity(ctx, {});
+    expect(calls.map((c) => c.wallet)).toEqual(['0xbbb']);
+    expect(lines.filter((l) => l.includes('solana skipped'))).toEqual(['solana skipped: HELIUS_API_KEY not set']);
+    expect(store.walletActivity.map((a) => a.wallet)).toEqual(['0xbbb']);
+    // Window ends 30 days after the newest launch (2024-03-01), not now.
+    expect(calls[0]?.until?.toISOString()).toBe('2024-03-31T00:00:00.000Z');
+    expect(calls[0]?.windowDays).toBe(365);
+  });
+
+  test('a fresh row is not re-measured, a stale one is, and --max caps the work', async () => {
+    const calls: string[] = [];
+    const history = noHistory({
+      fetchWalletActivity: async (input) => {
+        calls.push(input.wallet);
+        return { wallet: input.wallet, chain: input.chain, tokensTraded: 1, windowDays: 365, measuredAt: NOW.toISOString(), truncated: false };
+      },
+    });
+    const { ctx, store } = make({ keys: { etherscan: 'E' }, history });
+    store.winners = [eth, brett];
+    for (const w of ['0xa', '0xb', '0xc']) store.walletPositions.push(pos(w, eth, 'ethereum'), pos(w, { tokenId: eth.tokenId + 'x' }, 'ethereum'));
+    store.winners.push({ ...eth, tokenId: eth.tokenId + 'x' });
+    const act = (wallet: string, measuredAt: string): WalletActivity => ({ wallet, chain: 'ethereum', tokensTraded: 3, windowDays: 365, measuredAt, truncated: false });
+    store.walletActivity = [act('0xa', '2026-05-20T00:00:00.000Z'), act('0xb', '2026-01-01T00:00:00.000Z')];
+    await walletsActivity(ctx, { max: 1 });
+    expect(calls).toEqual(['0xb']); // 0xa is fresh; 0xb stale comes first, capped at 1
+  });
+
+  test('activityWindowEnd: newest launch + 30 days, never later than now, now when nothing is dated', () => {
+    expect(activityWindowEnd([eth, brett], NOW).toISOString()).toBe('2024-03-31T00:00:00.000Z');
+    expect(activityWindowEnd([wif], NOW)).toBe(NOW);
+    expect(activityWindowEnd([winner('base', BRETT, 'B', '2026-05-30T00:00:00.000Z')], NOW)).toEqual(NOW);
+  });
+});
+
+describe('wallets rank and show', () => {
+  const w1 = winner('ethereum', PEPE, 'PEPE', '2024-03-01T00:00:00.000Z');
+  const w2 = winner('ethereum', '0xE0f63a424a4439cBE457D80E4f4b51ad25b2c56C', 'SPX', '2024-04-01T00:00:00.000Z');
+  const p = (wallet: string, tokenId: string): WalletPosition => ({ wallet, chain: 'ethereum', tokenId, role: 'early-buyer', rank: 1, minutesAfterLaunch: 2 });
+  const act = (wallet: string, tokensTraded: number): WalletActivity => ({ wallet, chain: 'ethereum', tokensTraded, windowDays: 365, measuredAt: NOW.toISOString(), truncated: false });
+
+  function seeded(dryRun = false) {
+    const m = make({ dryRun });
+    m.store.winners = [w1, w2];
+    m.store.walletPositions = [
+      p('0xpicker', w1.tokenId), p('0xpicker', w2.tokenId),
+      p('0xspray', w1.tokenId), p('0xspray', w2.tokenId),
+      p('0xblind', w1.tokenId), p('0xblind', w2.tokenId),
+      p('0x7a250d5630b4cf539739df2c5dacb4c659f2488d', w1.tokenId), p('0x7a250d5630b4cf539739df2c5dacb4c659f2488d', w2.tokenId),
+      p('0xsingle', w1.tokenId),
+    ];
+    m.store.walletActivity = [act('0xpicker', 12), act('0xspray', 4000), act('0x7a250d5630b4cf539739df2c5dacb4c659f2488d', 5)];
+    return m;
+  }
+
+  test('rank stores picker as tracked, spray and routers as excluded, unmeasured as unverified', async () => {
+    const { ctx, store, lines } = seeded();
+    await walletsRank(ctx);
+    const byWallet = Object.fromEntries(store.trackedWallets.map((w) => [w.wallet, w]));
+    expect(byWallet['0xpicker']?.status).toBe('tracked');
+    expect(byWallet['0xspray']).toMatchObject({ status: 'excluded', excludedReason: 'spray' });
+    expect(byWallet['0xblind']?.status).toBe('unverified');
+    expect(byWallet['0x7a250d5630b4cf539739df2c5dacb4c659f2488d']).toMatchObject({ status: 'excluded', excludedReason: 'protocol:uniswap' });
+    expect(byWallet['0xsingle']).toBeUndefined();
+    expect(lines[0]).toContain('1 tracked, 1 unverified');
+    expect(lines.some((l) => l.includes('0xpicker'))).toBe(true);
+  });
+
+  test('--dry-run ranks and prints but writes nothing', async () => {
+    const { ctx, store, lines } = seeded(true);
+    await walletsRank(ctx);
+    expect(store.trackedWallets).toEqual([]);
+    expect(lines[0]).toContain('dry run');
+  });
+
+  test('show lists the ranking, one wallet with the winners it hit, and says so when empty', async () => {
+    const { ctx, store, lines } = seeded();
+    await walletsShow(ctx, {});
+    expect(lines).toEqual(['no ranking yet: run `wallets rank`']);
+    await walletsRank(ctx);
+    lines.length = 0;
+    await walletsShow(ctx, { top: 1 });
+    expect(lines).toHaveLength(2); // header + one row
+    expect(lines[1]).toContain('0xpicker');
+    lines.length = 0;
+    expect(await walletsShow(ctx, { wallet: '0xPICKER' })).toBe(0);
+    expect(lines.join('\n')).toContain('hit: PEPE, SPX');
+    expect(await walletsShow(ctx, { wallet: '0xnobody' })).toBe(1);
+    expect(store.calls).toContain('replaceTrackedWallets');
+  });
+
+  test('infrastructureReason knows routers, exchanges and burn addresses, not ordinary wallets', () => {
+    expect(infrastructureReason('0x7A250d5630B4cF539739dF2C5dAcb4c659F2488D', 'ethereum')).toBe('protocol:uniswap');
+    expect(infrastructureReason('5tzFkiKscXHK5ZXCGbXZxdw7gTjjD1mBwuoFbhUvuAi9', 'solana')).toBe('cex:binance');
+    expect(infrastructureReason('0x000000000000000000000000000000000000dEaD', 'base')).toBe('burn');
+    expect(infrastructureReason('0xsomebody', 'ethereum')).toBeUndefined();
+  });
+});

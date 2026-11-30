@@ -4,6 +4,7 @@ import type { ChainAnalysis } from './onchain';
 import type { OrganicVerdict, ProvenanceReport, ProvenanceScore, ScoreComponents, ScoreTier } from './provenance';
 import type { SocialFirstSeen, SocialSighting, SocialStats } from './social';
 import type { WatchEntry, WatchQuery } from './watchlist';
+import type { TrackedStatus, TrackedWallet, WalletActivity, WalletPosition, WinnerToken } from './wallets';
 
 export type RunStatus = 'running' | 'ok' | 'partial' | 'failed';
 
@@ -290,6 +291,24 @@ export interface ProvenanceStore {
    * `outcomeMaxLagHours` of its score, joined to the report it was scored on.
    */
   calibrationRows(horizonHours: number): Promise<CalibrationRow[]>;
+
+  /**
+   * Wallet crossover (docs/wallets.md). Written only by the manual `wallets`
+   * command, read by the pipeline to match live tokens. `saveWinners` upserts
+   * and keeps an existing `launchedAt`/`addedAt` when the new row has none.
+   */
+  saveWinners(winners: WinnerToken[]): Promise<void>;
+  listWinners(): Promise<WinnerToken[]>;
+  /** Upserts on (wallet, token, role). */
+  saveWalletPositions(positions: WalletPosition[]): Promise<void>;
+  listWalletPositions(query?: { tokenId?: string; wallet?: string; chain?: string }): Promise<WalletPosition[]>;
+  /** Upserts on wallet: a re-measure replaces the earlier count. */
+  saveWalletActivity(rows: WalletActivity[]): Promise<void>;
+  listWalletActivity(): Promise<WalletActivity[]>;
+  /** Replaces the whole ranking in one batch: delete, then insert. */
+  replaceTrackedWallets(list: TrackedWallet[]): Promise<void>;
+  /** Best score first. */
+  listTrackedWallets(query?: { status?: TrackedStatus }): Promise<TrackedWallet[]>;
 
   /** Cache for fetched evidence pages, keyed by URL hash. */
   getCachedEvidence(key: string, maxAgeHours: number): Promise<string | null>;
