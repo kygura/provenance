@@ -129,6 +129,15 @@ prints Helius's error as a note and writes nothing for that token.
   stay unranked)` once. They have no activity row, so `rank` leaves them
   `unverified` (score 0) and they are never matched against a live token. This
   is intentional: there is no free per-wallet history source for Base.
+- **One EVM address is one wallet across chains.** `walletKey` gives every
+  EVM chain the same `evm:<address>` key, so an address early on an Ethereum
+  winner and on a Base winner counts as one crossover with two winners, and a
+  tracked wallet matches a token on either chain. Such a wallet is read on
+  Ethereum (`preferredChain`): its activity comes from Etherscan, so the
+  denominator counts its Ethereum tokens only and undercounts Base trading
+  (its hit rate reads optimistic). A wallet seen only on Base stays
+  `unverified`. Rows stored with the older `ethereum:`/`base:` keys still
+  group correctly, since every reader recomputes the key from (chain, wallet).
 - **Cloudflare.** Blockscout may answer bots with a Cloudflare challenge page
   instead of JSON. That prints `Blockscout returned a non-JSON page (likely a
   bot challenge) for <chain>`, the token or wallet gets no rows, and nothing

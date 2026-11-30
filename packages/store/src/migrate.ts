@@ -320,7 +320,8 @@ export const MIGRATIONS: Migration[] = [
       // Evidence about wallets, written by the manual `wallets` command only. No
       // foreign keys to `tokens`: a winner may never have trended in our window,
       // and the ranking must survive a run being pruned. `wallet_key` is
-      // walletKey(chain, wallet): lowercase for EVM, exact case for Solana.
+      // walletKey(chain, wallet): `evm:<lowercase>` for every EVM chain (one
+      // owner across chains), `solana:<exact case>` for Solana.
       `CREATE TABLE IF NOT EXISTS winners (
   token_id TEXT PRIMARY KEY,
   chain TEXT NOT NULL,

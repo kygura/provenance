@@ -5,6 +5,7 @@ import {
   RECENCY_HALF_LIFE_DAYS,
   earliness,
   matchSmartMoney,
+  preferredChain,
   rankWallets,
   walletKey,
   winnerWeight,
@@ -46,10 +47,16 @@ function act(wallet: string, tokensTraded: number, truncated = false): WalletAct
 const winners = [winner('A', OLD), winner('B', OLD), winner('C', OLD)];
 
 describe('walletKey', () => {
-  test('lowercases EVM addresses and leaves Solana alone', () => {
-    expect(walletKey('ethereum', '0xABCdef')).toBe('ethereum:0xabcdef');
+  test('one lowercase evm: key for an address on every EVM chain; Solana keeps its case', () => {
+    expect(walletKey('ethereum', '0xABCdef')).toBe('evm:0xabcdef');
+    expect(walletKey('base', '0xAB')).toBe(walletKey('ethereum', '0xab'));
     expect(walletKey('solana', 'AbC')).toBe('solana:AbC');
-    expect(walletKey('base', '0xAB')).not.toBe(walletKey('ethereum', '0xAB'));
+  });
+
+  test('preferredChain keeps ethereum once seen, else the first chain', () => {
+    expect(preferredChain('base', 'ethereum')).toBe('ethereum');
+    expect(preferredChain('ethereum', 'base')).toBe('ethereum');
+    expect(preferredChain('base', 'base')).toBe('base');
   });
 });
 
@@ -197,6 +204,36 @@ describe('rankWallets', () => {
     });
     expect(out).toHaveLength(1);
     expect(out[0]?.status).toBe('tracked');
+  });
+});
+
+describe('cross-chain EVM wallets', () => {
+  const ethW: WinnerToken = { tokenId: 'ethereum:0xe1', chain: 'ethereum', address: '0xe1', symbol: 'E1', launchedAt: OLD, addedAt: OLD };
+  const baseW: WinnerToken = { tokenId: 'base:0xb1', chain: 'base', address: '0xb1', symbol: 'B1', launchedAt: OLD, addedAt: OLD };
+  const evmPos = (chain: 'ethereum' | 'base', wallet: string, tokenId: string): WalletPosition => ({
+    wallet, chain, tokenId, role: 'early-buyer', rank: 1, minutesAfterLaunch: 0,
+  });
+
+  test('one address early on an Ethereum winner and a Base winner is one crossover, read on ethereum', () => {
+    const out = rankWallets({
+      winners: [ethW, baseW],
+      // Base position first, checksum case differs: still one wallet.
+      positions: [evmPos('base', '0xAbC', 'base:0xb1'), evmPos('ethereum', '0xabc', 'ethereum:0xe1')],
+      activity: [{ wallet: '0xabc', chain: 'ethereum', tokensTraded: 10, windowDays: 365, measuredAt: OLD, truncated: false }],
+      now: NOW,
+    });
+    expect(out).toHaveLength(1);
+    expect(out[0]).toMatchObject({ winnersHit: 2, chain: 'ethereum', status: 'tracked', tokens: ['base:0xb1', 'ethereum:0xe1'] });
+  });
+
+  test('a wallet tracked from Ethereum matches among a Base token\'s early buyers', () => {
+    const tw: TrackedWallet = { wallet: '0xabc', chain: 'ethereum', score: 1, winnersHit: 2, tokens: [], status: 'tracked', updatedAt: OLD };
+    const hit = matchSmartMoney({
+      chain: 'base',
+      candidates: [{ wallet: '0xABC', role: 'early-buyer' }],
+      tracked: new Map([[walletKey('ethereum', '0xabc'), tw]]),
+    });
+    expect(hit?.matched.map((m) => m.wallet)).toEqual(['0xABC']);
   });
 });
 
