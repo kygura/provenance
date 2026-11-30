@@ -581,17 +581,27 @@ export async function walletsShow(ctx: WalletsContext, flags: WalletsFlags): Pro
       print(`${flags.wallet} is not in the ranking (it needs ${MIN_WINNERS_HIT}+ winners and a \`wallets rank\`)`);
       return 1;
     }
-    for (const line of trackedTable(list)) print(line);
-    const winners = new Map((await store.listWinners()).map((w) => [w.tokenId, w.symbol] as const));
-    for (const w of list) {
-      print(`  ${shortAddress(w.wallet, 6, 4)} hit: ${w.tokens.map((t) => winners.get(t) ?? t).join(', ')}`);
-    }
-    return 0;
-  }
-  if (list.length === 0) {
+  } else if (list.length === 0) {
     print('no ranking yet: run `wallets rank`');
     return 0;
+  } else {
+    list = list.slice(0, flags.top ?? DEFAULT_SHOW_TOP);
   }
-  for (const line of trackedTable(list.slice(0, flags.top ?? DEFAULT_SHOW_TOP))) print(line);
+  for (const line of trackedTable(list)) print(line);
+  // Under the table: which winners each wallet hit, and how early it got in.
+  const winners = new Map((await store.listWinners()).map((w) => [w.tokenId, w] as const));
+  for (const w of list) {
+    const positions = await store.listWalletPositions({ wallet: w.wallet });
+    const hits = w.tokens.map((tokenId) => {
+      const winner = winners.get(tokenId);
+      const early = positions
+        .filter((p) => p.tokenId === tokenId && p.minutesAfterLaunch !== undefined)
+        .map((p) => p.minutesAfterLaunch as number);
+      const minutes = early.length > 0 ? Math.min(...early) : undefined;
+      const when = minutes === undefined ? '' : ` +${minutes < 60 ? `${Math.round(minutes)}m` : `${(minutes / 60).toFixed(1)}h`}`;
+      return `${winner?.symbol ?? tokenId} (${winner?.chain ?? tokenId.split(':')[0]}${when})`;
+    });
+    print(`  ${shortAddress(w.wallet, 6, 4)} hit: ${hits.join(', ')}`);
+  }
   return 0;
 }
