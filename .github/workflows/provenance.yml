@@ -5,8 +5,8 @@ on:
     # Hourly, gated. `cli.ts cadence` decides whether this hour is due from
     # the trailing week of stored runs (apps/worker/src/cadence.ts): every 4 h
     # at quiet volume (02, 06, 10, 14, 18, 22 UTC), every 2 h when the meme
-    # market heats up, every hour at peak. CADENCE_MODE pins a level; auto mode
-    # stays at base until LLM_MAX_COST_USD_PER_DAY is set. GitHub's scheduler
+    # market heats up, every hour at peak. CADENCE_MODE defaults to peak
+    # (hourly); auto lets the signals decide. GitHub's scheduler
     # is best-effort and fires late under load, so the gate also runs an
     # overdue slot. It also stops running on repositories with no activity for
     # 60 days. Each skipped tick still bills a minute on a private repo

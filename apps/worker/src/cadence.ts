@@ -53,7 +53,7 @@ export interface CadenceSignals {
 export interface CadenceDecision {
   due: boolean;
   level: CadenceLevel;
-  /** The level the signals alone reached, before hysteresis, the pin or the interlock. */
+  /** The level the signals alone reached, before hysteresis or the pin. */
   measured: CadenceLevel;
   /** Inferred from the gap between the last two full runs. */
   previous: CadenceLevel;
@@ -66,8 +66,6 @@ export interface CadenceDecision {
 
 export interface CadenceOptions {
   mode: 'auto' | CadenceLevel;
-  /** `LLM_MAX_COST_USD_PER_DAY`. Auto mode stays at base without it. */
-  maxCostUsdPerDay: number;
   nowMs: number;
 }
 
@@ -158,10 +156,6 @@ export function decideCadence(runs: RunRecord[], options: CadenceOptions): Caden
         ? `level ${level} (measured; previous ${previous})`
         : `level ${level}: holding ${previous}, signals still above ${HOLD_FACTOR * 100}% of its thresholds (measured ${measured})`,
     );
-    if (level !== 'base' && options.maxCostUsdPerDay <= 0) {
-      reasons.push(`capped at base: set LLM_MAX_COST_USD_PER_DAY before the cadence can rise above it (wanted ${level})`);
-      level = 'base';
-    }
   }
 
   // Timing counts failed runs too: a pipeline that keeps failing must not be

@@ -42,7 +42,7 @@ function week(trending: number, alertsPerDay: number, launchesPerDay: number): R
   return runs;
 }
 
-const auto = { mode: 'auto' as const, maxCostUsdPerDay: 50, nowMs: NOW };
+const auto = { mode: 'auto' as const, nowMs: NOW };
 
 describe('signals', () => {
   test('averages trending over full runs and spreads launches and alerts over the week', () => {
@@ -122,12 +122,10 @@ describe('decideCadence', () => {
     expect(decision.due).toBe(true);
   });
 
-  test('stays at base without a daily LLM ceiling, whatever the signals say', () => {
-    const decision = decideCadence(week(25, 20, 20), { ...auto, maxCostUsdPerDay: 0, nowMs: NOW + 1 * H });
-    expect(decision.measured).toBe('peak');
-    expect(decision.level).toBe('base');
-    expect(decision.due).toBe(false);
-    expect(decision.reasons.some((r) => r.includes('LLM_MAX_COST_USD_PER_DAY'))).toBe(true);
+  test('auto rises with the signals; no daily LLM ceiling is needed for that', () => {
+    const decision = decideCadence(week(25, 20, 20), { ...auto, nowMs: NOW + 1 * H });
+    expect(decision.level).toBe('peak');
+    expect(decision.reasons.some((r) => r.includes('LLM_MAX_COST_USD_PER_DAY'))).toBe(false);
   });
 
   test('holds elevated while signals sit between 70% and 100% of its thresholds', () => {
@@ -141,8 +139,8 @@ describe('decideCadence', () => {
     expect(decision.level).toBe('elevated');
   });
 
-  test('a pin overrides the signals and the interlock', () => {
-    const decision = decideCadence(week(1, 0, 0), { mode: 'peak', maxCostUsdPerDay: 0, nowMs: NOW + 3 * H });
+  test('a pin overrides the signals', () => {
+    const decision = decideCadence(week(1, 0, 0), { mode: 'peak', nowMs: NOW + 3 * H });
     expect(decision.level).toBe('peak');
     expect(decision.due).toBe(true);
   });

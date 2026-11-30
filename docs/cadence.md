@@ -1,10 +1,11 @@
 # Full-run cadence
 
 The full run's cron in `provenance.yml` ticks every hour, and the first step of
-each scheduled job asks `cli.ts cadence` whether this hour is due. The answer
-comes from the stored runs, so the cadence follows the meme market without
-anyone having to call when the next cycle starts: hourly at most, every four
-hours at the slowest. A skipped hour writes no run row and costs only the job's
+each scheduled job asks `cli.ts cadence` whether this hour is due. By default
+(`CADENCE_MODE` unset or `peak`) every hour is due. Set `CADENCE_MODE=auto` to
+let the stored runs decide instead: hourly at most, every four hours at the
+slowest. The dashboard's settings panel changes the variable without leaving
+it. A skipped hour writes no run row and costs only the job's
 install step.
 
 | Level | Slots (UTC) | Runs/day |
@@ -63,8 +64,8 @@ stay as the fallback. After changing the Worker's crons it has to be redeployed
 
 | Variable | Default | Effect |
 |---|---|---|
-| `LLM_MAX_COST_USD_PER_DAY` | `0` (off) | Caps spend over the trailing 24 h across both lanes. Each run gets the smaller of this and `LLM_MAX_COST_USD_PER_RUN`. **Auto mode stays at base (every 4 h) until this is set**, because at peak the per-run ceiling alone allows 24× the spend, and at base 6×. With the routine set up (`RESEARCH_MODE` `api-then-routine`, the default) a spent daily ceiling no longer leaves tokens market-only: the rest of the day's research goes to the routine, so the ceiling bounds API spend and not coverage. |
-| `CADENCE_MODE` | `auto` | `base`, `elevated` or `peak` pins the level and ignores the signals and the interlock above. |
+| `LLM_MAX_COST_USD_PER_DAY` | `0` (off) | Caps spend over the trailing 24 h across both lanes. Each run gets the smaller of this and `LLM_MAX_COST_USD_PER_RUN`. Optional: the cadence no longer depends on it. Without it, an hourly cadence can spend up to 24× `LLM_MAX_COST_USD_PER_RUN` a day. With the routine set up (`RESEARCH_MODE` `api-then-routine`, the default) a spent daily ceiling no longer leaves tokens market-only: the rest of the day's research goes to the routine, so the ceiling bounds API spend and not coverage. |
+| `CADENCE_MODE` | `peak` | `peak` (hourly), `elevated`, `base` pin the level; `auto` follows the signals above. Editable from the dashboard (settings panel). |
 
 The research reuse window (`REANALYSE_AFTER_HOURS`, 72 h) means most hourly
 runs only re-snapshot and re-score tokens that already have reports. LLM spend

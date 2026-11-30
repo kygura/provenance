@@ -611,7 +611,6 @@ async function cmdCadence(
     const runs = await store.listRuns(RUN_HISTORY_LIMIT);
     const decision = decideCadence(runs, {
       mode: app.cadence.mode,
-      maxCostUsdPerDay: app.llm.maxCostUsdPerDay,
       nowMs,
     });
     for (const reason of decision.reasons) print(style.dim(reason));

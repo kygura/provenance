@@ -737,5 +737,7 @@ export function loadConfig(raw: Record<string, string | undefined> = process.env
 
 function cadenceMode(value: string | undefined): CadenceConfig['mode'] {
   const mode = value?.trim().toLowerCase();
-  return mode === 'base' || mode === 'elevated' || mode === 'peak' ? mode : 'auto';
+  // Hourly unless told otherwise: narratives move within the hour, and the
+  // per-run ceiling plus the routine overflow bound what an hourly run spends.
+  return mode === 'base' || mode === 'elevated' || mode === 'auto' ? mode : 'peak';
 }
