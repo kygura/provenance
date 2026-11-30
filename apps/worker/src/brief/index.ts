@@ -249,6 +249,8 @@ export async function runBrief(options: RunBriefOptions): Promise<BriefResult> {
   const track = await queryTrackRecord(db);
   const clusters = await queryClusters(db);
   const rows = fresh && cur ? await queryDossiers(db, cur.id, prev?.id) : [];
+  // Wallet matches stay out of the brief unless WALLETS_MATCH is on, including ones stored before it was turned off.
+  if (!app.walletsMatch) for (const row of rows) delete row.smartMoney;
   const verdicts = fresh && cur ? await queryVerdictHistory(db, cur.id) : new Map();
   const notable = selectNotable(rows, alerts, verdicts, nowMs);
 

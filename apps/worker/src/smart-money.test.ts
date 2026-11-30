@@ -90,14 +90,26 @@ describe('the pipeline stores the match on the chain analysis', () => {
 
     const harness = makeHarness({ snapshots: [snapshot], analyzeToken });
     harness.store.trackedWallets = [W('0xaaa')];
-    const record = await runPipeline(makeConfig(), silentLogger, harness.deps, { runId: 'run_sm', concurrency: 1 });
+    const on = { ...makeConfig(), walletsMatch: true };
+    const record = await runPipeline(on, silentLogger, harness.deps, { runId: 'run_sm', concurrency: 1 });
     expect(record.status).toBe('ok');
     expect(harness.store.chainAnalyses[0]?.smartMoney?.matched.map((m) => m.wallet)).toEqual(['0xaaa']);
 
     const broken = makeHarness({ snapshots: [snapshot], analyzeToken });
     broken.store.failOn = { method: 'listTrackedWallets' };
-    const ok = await runPipeline(makeConfig(), silentLogger, broken.deps, { runId: 'run_sm2', concurrency: 1 });
+    const ok = await runPipeline(on, silentLogger, broken.deps, { runId: 'run_sm2', concurrency: 1 });
     expect(ok.status).toBe('ok');
     expect(broken.store.chainAnalyses[0]?.smartMoney).toBeUndefined();
+  });
+
+  test('off by default (WALLETS_MATCH unset): the list is not read and nothing is stored', async () => {
+    const snapshot = makeSnapshot(TOKEN);
+    const analyzeToken = async () => ({ ...makeChainAnalysis(TOKEN), earlyBuyers: [{ address: '0xaaa', boughtPct: 3 }] });
+    const harness = makeHarness({ snapshots: [snapshot], analyzeToken });
+    harness.store.trackedWallets = [W('0xaaa')];
+    expect(makeConfig().walletsMatch).toBeFalsy();
+    await runPipeline(makeConfig(), silentLogger, harness.deps, { runId: 'run_sm3', concurrency: 1 });
+    expect(harness.store.calls).not.toContain('listTrackedWallets');
+    expect(harness.store.chainAnalyses[0]?.smartMoney).toBeUndefined();
   });
 });

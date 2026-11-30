@@ -413,6 +413,13 @@ export interface AppConfig {
    * (docs/wallets.md). Never used by a scheduled run.
    */
   alchemyApiKey?: string;
+  /**
+   * WALLETS_MATCH: whether runs compare live tokens with the tracked-wallet
+   * list and the brief shows the match. Off by default: the crossover found
+   * mostly bots on a small, dormant sample (docs/wallets.md). The manual
+   * `wallets` commands work either way.
+   */
+  walletsMatch?: boolean;
   /** Exa search: finds DexTools' trending pairs, and is the search tool for every non-Anthropic model. */
   exaApiKey?: string;
   pipeline: PipelineConfig;
@@ -581,6 +588,7 @@ export function loadConfig(raw: Record<string, string | undefined> = process.env
     etherscanApiKey: env.ETHERSCAN_API_KEY,
     heliusApiKey: env.HELIUS_API_KEY || undefined,
     alchemyApiKey: env.ALCHEMY_API_KEY?.trim() || undefined,
+    walletsMatch: bool(env.WALLETS_MATCH, false),
     exaApiKey: env.EXA_API_KEY || undefined,
     dataDir: env.PROVENANCE_DATA_DIR ?? './data',
     logLevel: (env.LOG_LEVEL as AppConfig['logLevel']) ?? 'info',

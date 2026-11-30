@@ -462,6 +462,8 @@ impostor, manufactured at B+), then by size of change.
    cabal caught by who funded the wallets rather than when they bought; it
    is null without `ETHERSCAN_API_KEY` or when the trace didn't run. `early_buy_pct` is null when the scan didn't reach the
    start of trading, which is normal for older trending tokens.
+   `smart_money` is off by default (`WALLETS_MATCH` unset): leave it out of
+   the brief, including older rows that still carry a value. When it is on,
    `smart_money` (JSON `{checked, matched[], sharedFunder?}`, null when the
    tracked-wallet list was empty or nothing was checked) lists wallets from
    the tracked-wallet list (`docs/wallets.md`) found among the early buyers
