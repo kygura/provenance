@@ -4,6 +4,8 @@ import {
   MAX_TOKENS_TRADED,
   RECENCY_HALF_LIFE_DAYS,
   earliness,
+  coTradingClusters,
+  CO_TRADE_MIN_SAME_BLOCK,
   EARLINESS_CAP_MINUTES,
   matchSmartMoney,
   preferredChain,
@@ -347,5 +349,45 @@ describe('matchSmartMoney', () => {
       funders: new Map([['a', 'F1'], ['z', 'F1']]),
     });
     expect(withUnmatched?.sharedFunder).toBeUndefined();
+  });
+});
+
+describe('co-trading', () => {
+  const prints = (offset: number, n: number, sameUntil: number) =>
+    Object.fromEntries(Array.from({ length: n }, (_, i) => [`0xt${i}`, i < sameUntil ? 1000 + i : 5000 + i + offset]));
+
+  test('wallets that first-buy the same tokens in the same blocks cluster; a few shared launch blocks do not', () => {
+    const clusters = coTradingClusters([
+      { key: 'a', firstBuys: prints(0, 20, 20) },
+      { key: 'b', firstBuys: prints(1, 20, 19) },
+      { key: 'c', firstBuys: prints(2, 21, 18) }, // links through a and b
+      { key: 'sniper', firstBuys: prints(3, 40, 4) }, // shares 4 launch blocks: below the minimum
+      { key: 'blind' }, // no fingerprint: never links
+    ]);
+    expect(clusters.get('a')).toBeDefined();
+    expect(clusters.get('a')).toBe(clusters.get('b'));
+    expect(clusters.get('a')).toBe(clusters.get('c'));
+    expect(clusters.has('sniper')).toBe(false);
+    expect(clusters.has('blind')).toBe(false);
+    expect(CO_TRADE_MIN_SAME_BLOCK).toBe(5);
+  });
+
+  test('rank keeps the best-scoring co-trader tracked and excludes the rest as co-trading', () => {
+    const fp = prints(0, 12, 12);
+    const out = rankWallets({
+      winners,
+      positions: [pos('lead', 'A', 30), pos('lead', 'B', 30), pos('twin', 'A', 30), pos('twin', 'B', 30), pos('solo', 'A', 30), pos('solo', 'B', 30)],
+      activity: [
+        { ...act('lead', 12), firstBuys: fp },
+        { ...act('twin', 40), firstBuys: fp },
+        { ...act('solo', 12), firstBuys: prints(9, 12, 0) },
+      ],
+      now: NOW,
+    });
+    const by = Object.fromEntries(out.map((w) => [w.wallet, w]));
+    expect(by.lead).toMatchObject({ status: 'tracked', coTraders: ['twin'] });
+    expect(by.twin).toMatchObject({ status: 'excluded', excludedReason: 'co-trading', coTradesWith: 'lead', score: 0 });
+    expect(by.solo?.status).toBe('tracked');
+    expect(out.at(-1)?.wallet).toBe('twin');
   });
 });

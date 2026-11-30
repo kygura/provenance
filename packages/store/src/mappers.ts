@@ -732,7 +732,22 @@ export function rowToActivity(row: SqlRow): WalletActivity {
     windowDays: asNumber(row.window_days) ?? 0,
     measuredAt: text(row.measured_at),
     truncated: asNumber(row.truncated) === 1,
+    ...firstBuysOf(row.first_buys_json),
   };
+}
+
+/** `{contract: block}` from wallet_first_buys.data_json; anything malformed reads as no fingerprint. */
+function firstBuysOf(value: unknown): { firstBuys?: Record<string, number> } {
+  if (typeof value !== 'string' || value === '') return {};
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, number> = {};
+    for (const [k, v] of Object.entries(parsed)) if (typeof v === 'number' && Number.isFinite(v)) out[k] = v;
+    return { firstBuys: out };
+  } catch {
+    return {};
+  }
 }
 
 export function activityRowArgs(a: WalletActivity): (string | number)[] {
