@@ -132,6 +132,11 @@ jobs:
           LLM_SEARCH_MODEL: ${{ vars.LLM_SEARCH_MODEL }}
           LLM_TRIAGE_MODEL: ${{ vars.LLM_TRIAGE_MODEL }}
           LLM_PRICING: ${{ vars.LLM_PRICING }}
+          # Research routine (docs/research-routine.md); unset = api mode.
+          RESEARCH_MODE: ${{ vars.RESEARCH_MODE }}
+          ROUTINE_GRACE_HOURS: ${{ vars.ROUTINE_GRACE_HOURS }}
+          ROUTINE_TRIGGER_URL: ${{ secrets.ROUTINE_TRIGGER_URL }}
+          ROUTINE_TRIGGER_TOKEN: ${{ secrets.ROUTINE_TRIGGER_TOKEN }}
           # Shared by both lanes across the trailing 24 h; blank or 0 = off.
           LLM_MAX_COST_USD_PER_DAY: ${{ vars.LLM_MAX_COST_USD_PER_DAY }}
           LLM_MAX_WEB_SEARCHES: ${{ vars.LLM_MAX_WEB_SEARCHES }}

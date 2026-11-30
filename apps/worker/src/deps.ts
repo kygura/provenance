@@ -39,6 +39,8 @@ import type {
   WatchEntry,
 } from '@provenance/core';
 import { createLogger } from '@provenance/core';
+import type { RoutineConfig } from '@provenance/core';
+import type { FireResult, RoutineLoad, RoutinePayload, RoutineToken } from '@provenance/research';
 import { createPairFetcher, type PairFetcher } from './outcomes';
 
 export interface DiscoveryResult {
@@ -71,6 +73,14 @@ export interface PipelineDeps {
   createResearcher(app: AppConfig, logger: Logger): ProvenanceResearcher;
   createAnchorChecker(app: AppConfig, logger: Logger): AnchorChecker;
   promptVersion: string;
+  /**
+   * Research routine (docs/research-routine.md). Optional: a harness without
+   * them treats RESEARCH_MODE as api.
+   */
+  loadRoutineReport?(dir: string, snapshot: TokenSnapshot, options: { maxAgeHours: number }): RoutineLoad;
+  routineToken?(snapshot: TokenSnapshot, chain: ChainAnalysis | undefined): RoutineToken;
+  routinePayloadText?(payload: RoutinePayload): { text: string; sent: string[]; dropped: string[] };
+  fireRoutine?(config: RoutineConfig, text: string): Promise<FireResult>;
 
   // @provenance/store
   createStore(app: AppConfig): ProvenanceStore;
@@ -123,7 +133,16 @@ type SourcesModule = Pick<
   'discoverTrending' | 'mergeToSnapshots' | 'filterSnapshots' | 'triageOrder' | 'splitLanes' | 'fetchSocialTrending'
 >;
 type ChainModule = Pick<PipelineDeps, 'analyzeToken'>;
-type ResearchModule = Pick<PipelineDeps, 'collectEvidence' | 'createResearcher' | 'createAnchorChecker'> & {
+type ResearchModule = Pick<
+  PipelineDeps,
+  | 'collectEvidence'
+  | 'createResearcher'
+  | 'createAnchorChecker'
+  | 'loadRoutineReport'
+  | 'routineToken'
+  | 'routinePayloadText'
+  | 'fireRoutine'
+> & {
   PROMPT_VERSION?: string;
 };
 type StoreModule = Pick<PipelineDeps, 'createStore' | 'seedDemoData'>;
@@ -187,6 +206,10 @@ export async function loadRuntimeDeps(): Promise<PipelineDeps> {
     createResearcher: research.createResearcher,
     createAnchorChecker: research.createAnchorChecker,
     promptVersion: research.PROMPT_VERSION ?? 'unknown',
+    loadRoutineReport: research.loadRoutineReport,
+    routineToken: research.routineToken,
+    routinePayloadText: research.routinePayloadText,
+    fireRoutine: research.fireRoutine,
     createStore: store.createStore,
     seedDemoData: store.seedDemoData,
     createPairFetcher,

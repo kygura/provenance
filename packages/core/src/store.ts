@@ -33,6 +33,26 @@ export interface RunStats {
   social?: SocialStats;
   /** Outcome labelling step (docs/calibration.md). Absent when it did not run. */
   outcomes?: OutcomeStats;
+  /** Research routine (docs/research-routine.md). Absent when RESEARCH_MODE=api. */
+  routine?: RoutineStats;
+}
+
+export interface RoutineStats {
+  /** Reports loaded from committed files and saved this run. */
+  loaded: number;
+  /** Tokens the routine judged not worth a report (skip files). */
+  skipped: number;
+  /** Tokens dispatched earlier and still inside the grace window. */
+  waiting: number;
+  /** Tokens researched through the API because the routine did not deliver. */
+  fellBack: number;
+  /** Files present but rejected by the validator. */
+  invalid: number;
+  /** Tokens sent to the routine this run, and whether the trigger accepted them. */
+  dispatched: string[];
+  dispatchOk?: boolean;
+  /** The routine session the trigger started, when it answered. */
+  sessionUrl?: string;
 }
 
 export interface OutcomeStats {

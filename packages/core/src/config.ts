@@ -348,6 +348,31 @@ export interface ScoringConfig {
   generationBonus?: string;
 }
 
+/**
+ * Research through a Claude Code routine instead of API credits
+ * (docs/research-routine.md). The full run sends the tokens it has no fresh
+ * report for to the routine's API trigger; the routine researches them and
+ * commits one file per token under `reportsDir`; the next run loads those
+ * files. The launch lane's fast anchor check stays on the API either way.
+ */
+export interface RoutineConfig {
+  /**
+   * `api` (default): the existing API research, routine off.
+   * `routine`: never pay for research; tokens without a file score market-only.
+   * `routine-then-api`: API research only when the routine did not deliver:
+   * its trigger failed, or `graceHours` passed with no file.
+   */
+  mode: 'api' | 'routine' | 'routine-then-api';
+  /** The routine's fire URL: https://api.anthropic.com/v1/claude_code/routines/<id>/fire */
+  triggerUrl?: string;
+  /** The routine's own bearer token (not an API key). */
+  triggerToken?: string;
+  /** Where the routine commits reports, relative to the working directory. */
+  reportsDir: string;
+  /** How long a dispatched token waits for its file before it is dispatched again or falls back. */
+  graceHours: number;
+}
+
 export interface AppConfig {
   databaseUrl: string;
   databaseAuthToken?: string;
@@ -366,6 +391,7 @@ export interface AppConfig {
   cadence: CadenceConfig;
   outcomes: OutcomesConfig;
   scoring: ScoringConfig;
+  routine: RoutineConfig;
   /** Root for fixtures, artifacts and the local sqlite file. */
   dataDir: string;
   logLevel: 'debug' | 'info' | 'warn' | 'error';
@@ -385,6 +411,11 @@ function num(value: string | undefined, fallback: number): number {
   if (value === undefined || value.trim() === '') return fallback;
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+function routineMode(value: string | undefined): RoutineConfig['mode'] {
+  const mode = value?.trim().toLowerCase();
+  return mode === 'routine' || mode === 'routine-then-api' ? mode : 'api';
 }
 
 function bool(value: string | undefined, fallback: boolean): boolean {
@@ -646,6 +677,13 @@ export function loadConfig(raw: Record<string, string | undefined> = process.env
       horizonHours: num(env.OUTCOME_HORIZON_HOURS, 72),
       maxPerRun: num(env.OUTCOME_MAX_PER_RUN, 90),
       calibrationMinRows: num(env.CALIBRATION_MIN_ROWS, 200),
+    },
+    routine: {
+      mode: routineMode(env.RESEARCH_MODE),
+      triggerUrl: env.ROUTINE_TRIGGER_URL || undefined,
+      triggerToken: env.ROUTINE_TRIGGER_TOKEN || undefined,
+      reportsDir: env.ROUTINE_REPORTS_DIR || 'research/reports',
+      graceHours: num(env.ROUTINE_GRACE_HOURS, 6),
     },
     scoring: {
       weights: env.SCORE_WEIGHTS || undefined,

@@ -111,3 +111,21 @@ export {
   type ToolSpec,
   type UsageSink,
 } from './llm';
+export {
+  ROUTINE_FILE_VERSION,
+  ROUTINE_MODEL_LABEL,
+  ROUTINE_PAYLOAD_HEADER,
+  ROUTINE_PROMPT_VERSION,
+  ROUTINE_TEXT_LIMIT,
+  fireRoutine,
+  loadRoutineReport,
+  parseRoutineReport,
+  reportPath,
+  routinePayloadText,
+  routineToken,
+  type FireResult,
+  type RoutineLoad,
+  type RoutinePayload,
+  type RoutineReportFile,
+  type RoutineToken,
+} from './routine';

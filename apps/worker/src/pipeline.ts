@@ -37,6 +37,7 @@ import {
   nowIso,
 } from '@provenance/core';
 import { type PipelineDeps, loadRuntimeDeps } from './deps';
+import type { RoutineToken } from '@provenance/research';
 import {
   BUDGET_SOURCE,
   type LlmBudget,
@@ -48,6 +49,7 @@ import {
   sweepDormant,
 } from './launch-lane';
 import { OUTCOMES_SOURCE, collectOutcomes } from './outcomes';
+import { ROUTINE_SOURCE, type DispatchRecord, emptyRoutineStats, lastDispatches, routineAction } from './routine';
 import { collectSocial, emptySocialStats, isSocialSource, reconcileSocial } from './social';
 
 export interface RunOptions {
@@ -240,6 +242,26 @@ export async function runPipeline(
       await store.saveSnapshot(id, snapshot);
     }
 
+    // ---- Research routine (docs/research-routine.md) -------------------------
+    // Off unless RESEARCH_MODE says otherwise, and only on the full lane: the
+    // launch lane needs its anchor verdict inside the run.
+    const routineOn =
+      app.routine.mode !== 'api' &&
+      stats.lane === 'full' &&
+      resolved.loadRoutineReport !== undefined &&
+      resolved.routineToken !== undefined;
+    const routineStats = routineOn ? emptyRoutineStats() : undefined;
+    if (routineStats) stats.routine = routineStats;
+    const toDispatch: RoutineToken[] = [];
+    let dispatches = new Map<string, DispatchRecord>();
+    if (routineOn) {
+      try {
+        dispatches = lastDispatches(await store.listRuns(DAILY_SPEND_RUN_LIMIT), id);
+      } catch (error) {
+        log.warn('could not read earlier dispatches; treating every token as new', { error: errorMessage(error) });
+      }
+    }
+
     // ---- Stage 3-5: per-token treatment, bounded and budgeted ----------------
     let researcher: ProvenanceResearcher | undefined;
     let researcherFailed = false;
@@ -265,6 +287,45 @@ export async function runPipeline(
           tokenLog.info('reusing provenance report', {
             ageHours: Number(hoursBetween(prior.generatedAt).toFixed(1)),
           });
+        }
+
+        // ---- Stage 4b: the routine's committed report, or a reason to wait ---
+        let viaApi = provenance === undefined;
+        if (provenance === undefined && routineOn && routineStats) {
+          const load = resolved.loadRoutineReport!(app.routine.reportsDir, snapshot, {
+            maxAgeHours: app.pipeline.reanalyseAfterHours,
+          });
+          if (load.kind === 'invalid') {
+            routineStats.invalid += 1;
+            stats.sourceErrors.push({
+              source: ROUTINE_SOURCE,
+              error: `${snapshot.tokenId}: ${load.issues.slice(0, 2).join('; ')}`,
+            });
+          }
+          const action = routineAction(load, dispatches.get(snapshot.tokenId), app.routine);
+          if (action === 'use' && load.kind === 'report') {
+            await store.saveProvenance(id, load.report);
+            provenance = load.report;
+            routineStats.loaded += 1;
+            tokenLog.info('loaded routine report', { repairs: load.repairs.length });
+          } else if (action === 'skip') {
+            routineStats.skipped += 1;
+            tokenLog.info('routine judged it not worth a report; market-only score');
+          } else if (action === 'wait') {
+            routineStats.waiting += 1;
+            tokenLog.info('waiting on the routine; market-only score');
+          } else if (action === 'dispatch') {
+            toDispatch.push(resolved.routineToken!(snapshot, chain));
+            tokenLog.info('sending to the routine; market-only score');
+          } else {
+            routineStats.fellBack += 1;
+            tokenLog.info('routine did not deliver; researching through the API');
+          }
+          viaApi = action === 'api';
+        }
+
+        if (!viaApi) {
+          // Settled above: reused, loaded from the routine, or left to it.
         } else if (options.skipLlm) {
           tokenLog.debug('llm disabled; market-only score');
         } else if (budget.exhausted) {
@@ -326,6 +387,37 @@ export async function runPipeline(
         return { tokenId: snapshot.tokenId, status: 'failed', error: message, alerts: [] };
       }
     });
+
+    // One trigger per run, for every token still without a report. Not on
+    // --no-llm or a dry run: firing starts a real session.
+    if (routineStats && toDispatch.length > 0) {
+      if (options.skipLlm || app.pipeline.dryRun) {
+        log.info('routine dispatch skipped', { tokens: toDispatch.length, reason: options.skipLlm ? 'llm disabled' : 'dry run' });
+      } else if (!resolved.routinePayloadText || !resolved.fireRoutine) {
+        log.warn('routine dispatch unavailable in this build');
+      } else {
+        const payload = resolved.routinePayloadText({
+          batchId: `${id}-routine`,
+          runId: id,
+          fileVersion: 1,
+          reportsDir: app.routine.reportsDir,
+          tokens: toDispatch,
+        });
+        const fired = await resolved.fireRoutine(app.routine, payload.text);
+        routineStats.dispatched = payload.sent;
+        routineStats.dispatchOk = fired.ok;
+        if (fired.sessionUrl) routineStats.sessionUrl = fired.sessionUrl;
+        if (payload.dropped.length > 0) {
+          log.warn('routine payload over the size cap; tokens left for the next run', { dropped: payload.dropped });
+        }
+        if (fired.ok) {
+          log.info('routine dispatched', { tokens: payload.sent.length, session: fired.sessionUrl });
+        } else {
+          stats.sourceErrors.push({ source: ROUTINE_SOURCE, error: `trigger failed: ${fired.error ?? 'unknown'}` });
+          log.error('routine trigger failed', { error: fired.error, status: fired.status });
+        }
+      }
+    }
 
     for (const outcome of outcomes) {
       if (outcome.status === 'analysed') stats.analysed += 1;
